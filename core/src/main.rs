@@ -386,7 +386,7 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         Err(e) => { eprintln!("bad listen address: {e}"); platform::pause_if_double_clicked(); std::process::exit(2) }
     };
     let net = settings.net;
-    if !addr.ip().is_loopback() && net == config::NetMode::Local {
+    if !addr.ip().is_loopback() && net != config::NetMode::Lan {
         eprintln!("WARNING: listening on {addr}; prefer 127.0.0.1 behind a tunnel, or set net=lan on purpose.");
     }
     let expected = format!("Bearer {}", settings.token).into_bytes();
@@ -418,15 +418,13 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         .route("/mcp", axum::routing::post(mcp_post).get(mcp_other).delete(mcp_other))
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(ctx);
-    // The admin page lives on the main port at http://<host>:<port>/admin in every net mode
-    // (access token login): loopback in local mode, all interfaces in lan and tunnel modes.
-    // Requests arriving through the Cloudflare tunnel are rejected (see reject_tunneled):
-    // on the public side only /mcp is reachable, never the admin page.
+    // LAN devices can open the admin page at http://<ip>:<port>/admin (access token login), in lan
+    // mode only. Tunnel mode listens on loopback, and a request that still arrives through the
+    // Cloudflare tunnel (cf-ray / cf-connecting-ip) gets a 404 (see reject_tunneled).
     #[cfg(any(feature = "admin", feature = "admin-lite"))]
-    let router = router.nest_service(
-        "/admin",
-        admin::lan_router(&net_settings).layer(axum::middleware::from_fn(reject_tunneled)),
-    );
+    let router = if net_settings.net == config::NetMode::Lan {
+        router.nest_service("/admin", admin::lan_router(&net_settings).layer(axum::middleware::from_fn(reject_tunneled)))
+    } else { router };
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,

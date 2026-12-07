@@ -46,6 +46,15 @@ pub async fn supervise_cloudflared(s: Settings) {
     let _ = PID_FILE.set(pid_path.clone());
     kill_stale_cloudflared(&pid_path);
     let mut backoff = 5u64;
+    // Protocol watchdog: with tunnel_protocol unset, auto or quic, a tunnel that registers no
+    // connection for WATCHDOG_GRACE (UDP 7844 blackholed by a home router's transparent proxy,
+    // e.g. PassWall/FakeIP) is restarted on http2 (TCP 7844), and http2 is written to the config so
+    // the next start keeps it. An explicit tunnel_protocol=http2 is never touched.
+    let configured = s.tunnel_protocol.trim().to_lowercase();
+    let mut proto = configured.clone();
+    let may_demote = matches!(configured.as_str(), "" | "auto" | "quic");
+    let mut dead_runs = 0u32;
+    set_effective_protocol(if proto.is_empty() { "auto" } else { &proto });
     loop {
         let log = platform::private_opts().create(true).append(true).open(&log_path);
         let pair = log.and_then(|f| Ok((f.try_clone()?, f)));
@@ -59,7 +68,6 @@ pub async fn supervise_cloudflared(s: Settings) {
         // (auto) starts on QUIC and never demotes mid-session when a home router starts
         // blackholing UDP, which shows up as tunnel flapping (502/530); the panel watchdog
         // rotates this value on repeated failures and it persists in the env file.
-        let proto = s.tunnel_protocol.trim().to_lowercase();
         if matches!(proto.as_str(), "quic" | "http2" | "auto") {
             c.arg("--protocol").arg(&proto);
             ev(format!("tunnel mode: cloudflared protocol pinned to {proto}"));
@@ -113,7 +121,46 @@ pub async fn supervise_cloudflared(s: Settings) {
                 TUNNEL_RUNNING.store(true, Ordering::Relaxed);
                 TUNNEL_PID.store(child.id().unwrap_or(0), Ordering::Relaxed);
                 ev(format!("tunnel mode: cloudflared started (pid {:?}), log: {}", child.id(), log_path.display()));
-                let st = child.wait().await;
+                let mut demote = false;
+                let st = if may_demote && proto != "http2" {
+                    let state_dir = s.state_dir.clone();
+                    tokio::select! {
+                        st = child.wait() => st,
+                        _ = watch_no_connection(&state_dir, WATCHDOG_GRACE) => {
+                            demote = true;
+                            ev(format!("tunnel mode: no tunnel connection in {}s over {}; restarting cloudflared on http2 (TCP 7844)",
+                                       WATCHDOG_GRACE.as_secs(), if proto.is_empty() { "auto" } else { &proto }));
+                            let _ = child.start_kill();
+                            child.wait().await
+                        }
+                    }
+                } else {
+                    child.wait().await
+                };
+                if !demote && may_demote && proto != "http2" {
+                    // quick exits that never registered a connection count too
+                    if crate::net::tunnel_log_state(&s.state_dir).0 == 0 && started.elapsed() < WATCHDOG_GRACE {
+                        dead_runs += 1;
+                    } else {
+                        dead_runs = 0;
+                    }
+                    if dead_runs >= 3 {
+                        demote = true;
+                        ev("tunnel mode: cloudflared failed 3 times without a connection; switching to http2 (TCP 7844)");
+                    }
+                }
+                if demote {
+                    proto = "http2".into();
+                    dead_runs = 0;
+                    set_effective_protocol("http2");
+                    if !s.env_file.is_empty() {
+                        match crate::config::set_keys(Path::new(&s.env_file), &[("tunnel_protocol", Some("http2".into()))]) {
+                            Ok(()) => ev("tunnel mode: tunnel_protocol=http2 saved to the config (set it back to auto on the admin page)"),
+                            Err(e) => ev(format!("tunnel mode: could not save tunnel_protocol=http2: {e}")),
+                        }
+                    }
+                    backoff = 2;
+                }
                 platform::untrack(pid);
                 let _ = std::fs::remove_file(&pid_path);
                 TUNNEL_RUNNING.store(false, Ordering::Relaxed);
@@ -128,6 +175,35 @@ pub async fn supervise_cloudflared(s: Settings) {
         }
         tokio::time::sleep(Duration::from_secs(backoff)).await;
         backoff = (backoff * 2).min(60);
+    }
+}
+
+/// How long a fresh cloudflared may run without one registered connection before the watchdog
+/// moves it to http2.
+const WATCHDOG_GRACE: Duration = Duration::from_secs(90);
+
+static EFFECTIVE_PROTOCOL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_effective_protocol(p: &str) {
+    *EFFECTIVE_PROTOCOL.lock().unwrap_or_else(|e| e.into_inner()) = p.to_string();
+}
+
+/// The transport the running tunnel was started with (auto | quic | http2), empty when no tunnel.
+pub fn effective_protocol() -> String {
+    EFFECTIVE_PROTOCOL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Resolves once cloudflared has gone `grace` without a registered connection: never connected
+/// since it started, or every connection lost and not back for `grace`.
+async fn watch_no_connection(state_dir: &str, grace: Duration) {
+    let mut down_since = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if tunnel_log_state(state_dir).0 > 0 {
+            down_since = std::time::Instant::now();
+        } else if down_since.elapsed() >= grace {
+            return;
+        }
     }
 }
 

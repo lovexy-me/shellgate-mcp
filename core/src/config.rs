@@ -366,7 +366,9 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
     if net == NetMode::Tunnel && !tunnel_token.is_empty() && looks_like_placeholder(&tunnel_token) {
         return Err("SHELLGATE_TUNNEL_TOKEN is still a template value".into());
     }
-    let default_host = if net == NetMode::Local { "127.0.0.1" } else { "0.0.0.0" };
+    // tunnel mode stays on loopback: cloudflared reaches 127.0.0.1, and nobody on the same Wi-Fi
+    // can talk to /mcp or /admin directly. Only net=lan listens on every interface.
+    let default_host = if net == NetMode::Lan { "0.0.0.0" } else { "127.0.0.1" };
 
     let h = platform::home();
     let cfg_dir = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();

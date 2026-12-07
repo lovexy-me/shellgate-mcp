@@ -286,8 +286,8 @@ pub fn definitions() -> Value {
     #[cfg(feature = "net-tools")]
     if let Value::Array(a) = &mut v {
         a.extend([
-        json!({"name": "lan_scan", "description": "Find hosts on the local network by a TCP connect sweep (no root needed). targets: CIDR like 192.168.1.0/24, a range 192.168.1.10-40, or one address; defaults to the /24 around each local address. ports defaults to a common set (ssh, http(s), smb, rdp, adb 5555, vnc, rtsp...). Returns each responding host with its open ports and their likely service. Useful from a phone or WinPE to locate a TV (adb 5555) or PC (smb/rdp) on the far LAN.",
-         "inputSchema": obj(json!({"targets": s("CIDR, range or address; comma-separate several (optional)"), "ports": s("comma-separated ports (optional)"), "timeout_ms": i("per-connection timeout, default 600"), "concurrency": i("parallel connections, default 256")}), &[])}),
+        json!({"name": "lan_scan", "description": "Find hosts on the local network by a TCP connect sweep (no root needed). targets: CIDR like 192.168.1.0/24, a range 192.168.1.10-40, or one address; defaults to the /24 around each local address. ports defaults to a common set (ssh, http(s), smb, rdp, adb 5555, vnc, rtsp...). Returns each responding host with its open ports and their likely service. Useful from a phone or WinPE to locate a TV (adb 5555) or PC (smb/rdp) on the far LAN. adb_services lists Android 11+ wireless-debugging connect/pairing endpoints found by mDNS (feed them to adb_pair / adb_shell).",
+         "inputSchema": obj(json!({"mdns": b("Also browse mDNS for Android wireless debugging (_adb-tls-connect / _adb-tls-pairing, random ports) and legacy _adb._tcp; results in adb_services (default true)"), "targets": s("CIDR, range or address; comma-separate several (optional)"), "ports": s("comma-separated ports (optional)"), "timeout_ms": i("per-connection timeout, default 600"), "concurrency": i("parallel connections, default 256")}), &[])}),
         json!({"name": "http_request", "description": "Make an HTTP(S) request from this host and return status, headers and body (text, or base64 for binary). For talking to a device's web API/UI on the far LAN (router, camera, TV). insecure=true skips TLS verification for self-signed certs. Body is capped (default 256 KB).",
          "inputSchema": obj(json!({"url": s("http:// or https:// URL"), "method": s("GET (default), POST, PUT, ..."), "headers": json!({"type": "object", "description": "request headers (optional)", "additionalProperties": {"type": "string"}}), "body": s("request body (optional)"), "insecure": b("skip TLS certificate verification (self-signed devices)"), "timeout_s": i("default 30, max 120"), "max_bytes": i("max body bytes, default 262144")}), &["url"])}),
         json!({"name": "tcp_probe", "description": "Run repeated TCP connect timing probes against a host:port to distinguish LAN Wi-Fi jitter/loss from upstream broadband lag. Returns min/avg/p95/max/jitter ms and loss_pct.",
@@ -1518,8 +1518,15 @@ impl App {
                 }
                 let timeout = arg_i64(a, "timeout_ms", 600).clamp(50, 5000) as u64;
                 let conc = arg_i64(a, "concurrency", 256).clamp(8, 512) as usize;
-                let mut v = crate::lan::scan(targets, ports, timeout, conc).await;
+                let mdns = arg_bool(a, "mdns", true);
+                let (mut v, adb) = tokio::join!(
+                    crate::lan::scan(targets, ports, timeout, conc),
+                    async { if mdns { crate::lan::adb_mdns_discover(1500).await } else { vec![] } }
+                );
                 v["targets"] = json!(specs);
+                if mdns {
+                    v["adb_services"] = json!(adb);
+                }
                 Ok(v)
             }
             #[cfg(feature = "net-tools")]
@@ -1998,22 +2005,81 @@ mod tests {
         let a = serde_json::json!({"host": "192.168.2.1", "password": "secret", "code": "123456", "confirm_code": "abcdef"});
         let s = super::scrub_logged_args("ssh_exec", &a);
         assert_eq!(s["password"], "<redacted>");
-        assert_eq!(s["code"], "<redacted>");
+        assert_eq!(s["code"], "123456"); // only adb_pair's code is a credential
         assert_eq!(s["confirm_code"], "abcdef");
+        let p = super::scrub_logged_args("adb_pair", &serde_json::json!({"host": "h", "code": "123456"}));
+        assert_eq!(p["code"], "<redacted>");
+        let cf = super::scrub_logged_args("cloudflare_setup", &serde_json::json!({"api_token": "cfapitoken0123456789", "hostname": "x"}));
+        assert_eq!(cf["api_token"], "<redacted>");
+        let h = super::scrub_logged_args("http_request", &serde_json::json!({
+            "url": "http://r/", "headers": {"Authorization": "Bearer abc", "Cookie": "sid=1", "Accept": "*/*"},
+            "body": "user=a&pass=b"}));
+        assert_eq!(h["headers"]["Authorization"], "<redacted>");
+        assert_eq!(h["headers"]["Cookie"], "<redacted>");
+        assert_eq!(h["headers"]["Accept"], "*/*");
+        assert_eq!(h["body"], "<13 chars>");
+        let r = super::scrub_logged_args("run_command", &serde_json::json!({"command": "sh", "stdin": "echo hi"}));
+        assert_eq!(r["stdin"], "<7 chars stdin>");
     }
 }
 
+/// Argument names whose values are credentials: never written to the audit log.
+const SECRET_ARG_KEYS: &[&str] = &[
+    "password", "passwd", "passphrase", "private_key", "api_token", "api_key", "apikey", "token",
+    "tunnel_token", "secret", "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "x-auth-token", "x-admin-key", "cf-access-client-secret",
+];
+
+fn is_secret_arg(tool: &str, key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    // adb_pair's 6-digit pairing code is a credential; confirm_code is a one-time gate value and stays
+    (k == "code" && tool == "adb_pair") || SECRET_ARG_KEYS.contains(&k.as_str())
+        || (k.ends_with("_token") || k.ends_with("_secret") || k.ends_with("_password"))
+}
+
+fn scrub_value(tool: &str, v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if is_secret_arg(tool, k) && x.as_str().is_some_and(|t| !t.is_empty()) {
+                    *x = json!("<redacted>");
+                } else {
+                    scrub_value(tool, x);
+                }
+            }
+        }
+        Value::Array(a) => {
+            // headers given as [["Name","value"], ...]
+            for x in a.iter_mut() {
+                if let Value::Array(pair) = x {
+                    if pair.len() == 2 && pair[0].as_str().is_some_and(|n| is_secret_arg(tool, n)) {
+                        pair[1] = json!("<redacted>");
+                        continue;
+                    }
+                }
+                scrub_value(tool, x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What the audit log keeps of a call's arguments: credentials replaced by <redacted>, bulk
+/// payloads (uploaded bytes, HTTP bodies, stdin) reduced to their size. The text redactor then
+/// runs over the result as well.
 fn scrub_logged_args(name: &str, args: &Value) -> Value {
     let mut logged = args.clone();
     if let Some(Value::String(d)) = logged.get("data").filter(|_| name == "write_binary") {
         logged["data"] = json!(format!("<{} base64 chars>", d.len()));
     }
-    if let Value::Object(m) = &mut logged {
-        for k in ["password", "private_key", "passphrase", "code"] {
-            if m.get(k).and_then(Value::as_str).is_some_and(|v| !v.is_empty()) {
-                m.insert(k.into(), json!("<redacted>"));
-            }
+    for k in ["body", "body_base64"] {
+        if let Some(Value::String(b)) = logged.get(k).filter(|_| name == "http_request") {
+            logged[k] = json!(format!("<{} chars>", b.len()));
         }
     }
+    if let Some(Value::String(t)) = logged.get("stdin") {
+        logged["stdin"] = json!(format!("<{} chars stdin>", t.len()));
+    }
+    scrub_value(name, &mut logged);
     logged
 }

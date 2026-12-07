@@ -19,6 +19,8 @@ curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | head -c 600;
 # admin page refuses requests without the key
 test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18791/api/status)" != 200
 
+# assert a pattern is absent ("! grep" does not trip set -e, so spell it out)
+absent() { if grep -q "$@"; then echo "UNEXPECTED: a forbidden pattern was found"; exit 1; fi; }
 mcp() {
   curl -sf -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
     http://127.0.0.1:18790/mcp \
@@ -30,6 +32,33 @@ test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18790/mc
 out=$(mcp run_command '{"command":"id; uname -m; getprop ro.build.version.release; echo HOME=$HOME"}'); echo "$out"
 echo "$out" | grep -q 'u0_a'
 mcp connection_info '{}'
+
+# --- 0.4.1+ checks: new tools, secrets stay on the device, confirm gate, loopback only ---
+out=$(mcp tcp_probe '{"host":"127.0.0.1","port":8790,"count":3,"interval_ms":0}'); echo "$out"
+echo "$out" | grep -q '"loss_pct\\*":0'
+out=$(mcp dns_lookup '{"host":"www.cloudflare.com"}'); echo "$out" | head -c 300; echo
+echo "$out" | grep -q '"count'
+# the server's token is not in a child process's environment
+out=$(mcp run_command '{"command":"env | cut -d= -f1"}'); echo "$out" | head -c 600; echo
+absent -e 'SHELLGATE_TOKEN' <<<"$out"
+absent -e 'TUNNEL_TOKEN' <<<"$out"
+# a dangerous command answers confirmation_required and does not run
+adb shell run-as $P mkdir -p files/sgtest
+out=$(mcp run_command '{"command":"rm -rf $HOME/sgtest"}'); echo "$out" | head -c 400; echo
+echo "$out" | grep -q 'confirmation_required'
+adb shell run-as $P test -d files/sgtest
+# credentials passed as tool arguments never reach the audit log or the answer
+mcp http_request "{\"url\":\"http://127.0.0.1:8790/health\",\"headers\":{\"Authorization\":\"Bearer $TOKEN\",\"X-Admin-Key\":\"$KEY\"},\"body\":\"pw=$TOKEN\"}" > /dev/null
+mcp ssh_exec "{\"host\":\"127.0.0.1\",\"port\":1,\"command\":\"true\",\"password\":\"ci-ssh-pass-$TOKEN\",\"timeout_s\":3}" > /dev/null || true
+mcp adb_pair '{"host":"127.0.0.1","port":1,"code":"493817","timeout_s":5}' > /dev/null || true
+AUD=$(adb shell run-as $P cat files/logs/audit.jsonl | tr -d '\r')
+echo "audit entries: $(wc -l <<<"$AUD")"
+absent -F "$TOKEN" <<<"$AUD"
+absent -F "$KEY" <<<"$AUD"
+absent -e '493817' <<<"$AUD"
+echo "secrets stay out of the audit log"
+# lan_scan answers with the mDNS ADB field
+mcp lan_scan '{"targets":"10.0.2.2","ports":"5037","mdns":true}' | grep -q 'adb_services'
 mcp lan_scan '{"targets":"10.0.2.2-3","ports":"53,5037"}'
 out=$(mcp http_request '{"url":"https://www.cloudflare.com/cdn-cgi/trace","max_bytes":200}'); echo "$out"
 echo "$out" | grep -q 'fl='
@@ -51,6 +80,34 @@ for i in $(seq 1 20); do curl -sf "$URL/health" && { ok=1; break; }; sleep 3; do
 test -n "$ok"; echo; echo "quick tunnel from Android works"
 # through the tunnel, MCP still needs the token
 test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -d '{}')" = 401
+
+# the admin page is never served through the tunnel
+test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/admin/")" = 404
+adb shell run-as $P pkill -f 'libcloudflared.so tunnel --no-autoupdate --url' || true
+
+# WebView admin page loads over loopback http (network security config allows only 127.0.0.1)
+LOGCAT=$(adb logcat -d || true)
+absent -e 'ERR_CLEARTEXT_NOT_PERMITTED' <<<"$LOGCAT"
+
+# tunnel mode: listens on loopback only, and the watchdog moves a failing tunnel to http2
+curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
+  -d '{"net":"tunnel","tunnel_token":"eyJhIjoiY2ktbm90LWEtcmVhbC10dW5uZWwifQ"}'; echo
+curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo
+sleep 6
+curl -sf http://127.0.0.1:18790/health; echo
+TCP=$(adb shell run-as $P cat /proc/net/tcp /proc/net/tcp6 | tr -d '\r')
+echo "$TCP" | grep ':2256 ' | head
+echo "$TCP" | grep -q '0100007F:2256 '
+absent -E '(00000000|00000000000000000000000000000000):2256 ' <<<"$TCP"
+ok=
+for i in $(seq 1 60); do
+  adb shell run-as $P cat files/shellgate.env | tr -d '\r' | grep -q '^tunnel_protocol=http2' && { ok=1; break; }; sleep 3
+done
+adb shell run-as $P cat files/logs/shellgate.log | grep -i 'tunnel mode' | tail -8
+test -n "$ok"; echo "watchdog switched the tunnel to http2"
+curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | grep -o '"protocol":"[a-z0-9]*"'
+curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
+  -d '{"net":"local","tunnel_token":"","tunnel_protocol":"auto"}'; echo
 
 # settings + restart from the admin API: the process re-execs in place and comes back
 curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo

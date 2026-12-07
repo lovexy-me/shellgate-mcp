@@ -20,6 +20,7 @@ jobs:
       matrix:
         include:
           - { abi: arm64-v8a, rust: aarch64-linux-android, goarch: arm64, clang: aarch64-linux-android }
+          - { abi: armeabi-v7a, rust: armv7-linux-androideabi, goarch: arm, clang: armv7a-linux-androideabi }
           - { abi: x86_64,    rust: x86_64-linux-android,  goarch: amd64, clang: x86_64-linux-android }
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +54,7 @@ jobs:
           cache: false
       - run: |
           cd cfd
-          CGO_ENABLED=1 GOOS=android GOARCH=${{ matrix.goarch }} CC="$NDKCC" \
+          CGO_ENABLED=1 GOOS=android GOARCH=${{ matrix.goarch }} GOARM=7 CC="$NDKCC" \
             go build -trimpath -ldflags "-s -w -X main.Version=$CFD_TAG -X main.BuildTime=$(date -u +%F)" \
             -o ../out/libcloudflared.so ./cmd/cloudflared
           file ../out/*.so
@@ -69,6 +70,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: jni-arm64-v8a, path: editions/android/app/src/main/jniLibs/arm64-v8a }
+      - uses: actions/download-artifact@v4
+        with: { name: jni-armeabi-v7a, path: editions/android/app/src/main/jniLibs/armeabi-v7a }
       - uses: actions/download-artifact@v4
         with: { name: jni-x86_64, path: editions/android/app/src/main/jniLibs/x86_64 }
       - uses: actions/setup-java@v4
@@ -90,6 +93,12 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk ../../dist/test-debug.apk
           # unsigned copy for personal builds (preset config added, then signed locally)
           ls -la ../../dist
+          # every ABI must be inside the APK (arm64 phones, 32-bit TV boxes, the x86_64 emulator)
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            for so in libshellgate.so libcloudflared.so; do
+              unzip -l ../../dist/shellgate-android-$V.apk | grep -q "lib/$abi/$so" || { echo "missing lib/$abi/$so"; exit 1; }
+            done
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: apk

@@ -342,6 +342,148 @@ pub async fn dns_lookup(host: &str, port: u16) -> Result<Value, String> {
     }))
 }
 
+// ---------------------------------------------------------------- mDNS: ADB wireless debugging
+
+/// DNS-SD service types Android announces: wireless debugging connect / pairing (Android 11+,
+/// random ports) and legacy `adb tcpip`.
+pub const ADB_MDNS_SERVICES: &[(&str, &str)] = &[
+    ("_adb-tls-connect._tcp.local", "connect"),
+    ("_adb-tls-pairing._tcp.local", "pairing"),
+    ("_adb._tcp.local", "adb"),
+];
+
+fn mdns_query(names: &[&str]) -> Vec<u8> {
+    let mut q = vec![0, 0, 0, 0, 0, names.len() as u8, 0, 0, 0, 0, 0, 0];
+    q[4] = (names.len() >> 8) as u8;
+    for n in names {
+        for label in n.trim_end_matches('.').split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&[0, 12, 0x80, 1]); // PTR, class IN with the unicast-response bit
+    }
+    q
+}
+
+/// Read a (possibly compressed) DNS name at `pos`; returns the name and the offset after it.
+fn dns_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = vec![];
+    let mut end = None;
+    for _ in 0..64 {
+        let len = *msg.get(pos)? as usize;
+        if len == 0 {
+            return Some((labels.join("."), end.unwrap_or(pos + 1)));
+        }
+        if len & 0xC0 == 0xC0 {
+            let ptr = ((len & 0x3F) << 8) | *msg.get(pos + 1)? as usize;
+            if end.is_none() {
+                end = Some(pos + 2);
+            }
+            if ptr >= msg.len() {
+                return None;
+            }
+            pos = ptr;
+            continue;
+        }
+        let l = msg.get(pos + 1..pos + 1 + len)?;
+        labels.push(String::from_utf8_lossy(l).to_string());
+        pos += 1 + len;
+    }
+    None
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct MdnsRecords {
+    /// service type -> instance names
+    pub ptr: Vec<(String, String)>,
+    /// instance -> (target host, port)
+    pub srv: Vec<(String, String, u16)>,
+    /// host -> IPv4
+    pub a: Vec<(String, Ipv4Addr)>,
+}
+
+/// Collect PTR / SRV / A records from one mDNS message (answers and additionals).
+pub fn parse_mdns_records(msg: &[u8], out: &mut MdnsRecords) -> Option<()> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+    let rr = u16::from_be_bytes([msg[6], msg[7]]) as usize
+        + u16::from_be_bytes([msg[8], msg[9]]) as usize
+        + u16::from_be_bytes([msg[10], msg[11]]) as usize;
+    let mut pos = 12;
+    for _ in 0..qd {
+        let (_, p) = dns_name(msg, pos)?;
+        pos = p + 4;
+    }
+    for _ in 0..rr.min(256) {
+        let (name, p) = dns_name(msg, pos)?;
+        let h = msg.get(p..p + 10)?;
+        let ty = u16::from_be_bytes([h[0], h[1]]);
+        let rdlen = u16::from_be_bytes([h[8], h[9]]) as usize;
+        let rd = p + 10;
+        msg.get(rd..rd + rdlen)?;
+        match ty {
+            12 => if let Some((inst, _)) = dns_name(msg, rd) { out.ptr.push((name.to_lowercase(), inst)); },
+            33 if rdlen >= 7 => {
+                let port = u16::from_be_bytes([msg[rd + 4], msg[rd + 5]]);
+                if let Some((target, _)) = dns_name(msg, rd + 6) { out.srv.push((name, target.to_lowercase(), port)); }
+            }
+            1 if rdlen == 4 => out.a.push((name.to_lowercase(), Ipv4Addr::new(msg[rd], msg[rd + 1], msg[rd + 2], msg[rd + 3]))),
+            _ => {}
+        }
+        pos = rd + rdlen;
+    }
+    Some(())
+}
+
+/// Turn collected records into ADB endpoints: [{service, instance, host, ip, port}].
+pub fn adb_endpoints(r: &MdnsRecords) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for (svc, kind) in ADB_MDNS_SERVICES {
+        for (ty, inst) in r.ptr.iter().filter(|(t, _)| t == svc) {
+            let _ = ty;
+            for (_, target, port) in r.srv.iter().filter(|(n, _, _)| n.eq_ignore_ascii_case(inst)) {
+                let ip = r.a.iter().find(|(h, _)| h == target).map(|(_, ip)| ip.to_string());
+                let e = json!({"service": kind, "instance": inst.split('.').next().unwrap_or(inst),
+                               "host": target, "ip": ip, "port": port});
+                if !out.contains(&e) {
+                    out.push(e);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Browse the LAN for ADB wireless-debugging services by mDNS for `wait_ms` (no root needed:
+/// a one-shot query from an ephemeral port with the unicast-response bit, plus the multicast group
+/// when it can be joined). Android 11+ picks random connect/pairing ports, so this is how adb_pair
+/// and adb_shell learn them without reading the phone's screen.
+pub async fn adb_mdns_discover(wait_ms: u64) -> Vec<Value> {
+    let names: Vec<&str> = ADB_MDNS_SERVICES.iter().map(|(n, _)| *n).collect();
+    let query = mdns_query(&names);
+    let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else { return vec![] };
+    let _ = sock.set_multicast_ttl_v4(255);
+    let dest: SocketAddr = "224.0.0.251:5353".parse().unwrap();
+    let mut rec = MdnsRecords::default();
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.clamp(200, 5000));
+    let mut sent = 0;
+    let mut buf = vec![0u8; 9000];
+    while Instant::now() < deadline {
+        if sent < 2 {
+            let _ = sock.send_to(&query, dest).await;
+            sent += 1;
+        }
+        let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400));
+        if let Ok(Ok((n, _))) = tokio::time::timeout(left, sock.recv_from(&mut buf)).await {
+            let _ = parse_mdns_records(&buf[..n], &mut rec);
+        }
+    }
+    adb_endpoints(&rec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +527,32 @@ mod tests {
         assert!(d["count"].as_u64().unwrap_or(0) >= 1);
         assert!(dns_lookup("bad host", 80).await.is_err());
         assert!(tcp_probe("127.0.0.1", 0, 1, 0, 100).await.is_err());
+    }
+
+    #[test]
+    fn adb_mdns_parse() {
+        // a reply carrying PTR + SRV + A for a wireless-debugging connect service
+        fn name(n: &str, out: &mut Vec<u8>) {
+            for l in n.split('.') { out.push(l.len() as u8); out.extend_from_slice(l.as_bytes()); }
+            out.push(0);
+        }
+        let mut m = vec![0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+        let svc = "_adb-tls-connect._tcp.local";
+        let inst = "adb-R58N123-AbCdEf._adb-tls-connect._tcp.local";
+        name(svc, &mut m); m.extend_from_slice(&[0, 12, 0, 1, 0, 0, 0, 120]);
+        let mut rd = vec![]; name(inst, &mut rd);
+        m.extend_from_slice(&(rd.len() as u16).to_be_bytes()); m.extend_from_slice(&rd);
+        name(inst, &mut m); m.extend_from_slice(&[0, 33, 0x80, 1, 0, 0, 0, 120]);
+        let mut rd = vec![0, 0, 0, 0, 0x9C, 0x41]; name("Android-7.local", &mut rd);
+        m.extend_from_slice(&(rd.len() as u16).to_be_bytes()); m.extend_from_slice(&rd);
+        name("Android-7.local", &mut m); m.extend_from_slice(&[0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 168, 5, 23]);
+        let mut r = MdnsRecords::default();
+        parse_mdns_records(&m, &mut r).unwrap();
+        let e = adb_endpoints(&r);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0]["service"], "connect");
+        assert_eq!(e[0]["port"], 40001);
+        assert_eq!(e[0]["ip"], "192.168.5.23");
+        assert!(parse_mdns_records(&[0u8; 5], &mut r).is_none());
     }
 }

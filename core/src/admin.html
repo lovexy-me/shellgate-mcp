@@ -143,6 +143,9 @@
       <div class="hint" id="s-tt-state"></div>
       <label>公网地址</label>
       <input id="s-pu" autocomplete="off" placeholder="https://xxx.你的域名">
+      <label for="s-proto" style="display:block;margin-top:10px">隧道协议</label>
+      <select id="s-proto"><option value="auto">自动（默认，QUIC 不通会自动改用 HTTP/2）</option><option value="http2">HTTP/2（TCP 7844，家里路由器有代理时更稳）</option><option value="quic">QUIC（UDP 7844）</option></select>
+      <div class="hint" id="s-proto-state"></div>
       <div class="hint">在隧道的「公共主机名」里，服务填 <span class="mono">http://127.0.0.1:<span id="port">8790</span></span></div>
     </div>
 
@@ -266,6 +269,8 @@ async function load() {
   showTok();
   if (!NET_DIRTY) { SEL = CUR; paint(); }
   const pu = $('s-pu'); if (document.activeElement !== pu && !pu.dataset.dirty) pu.value = (d.public_url || '').replace(/\/mcp$/, '');
+  const pr = $('s-proto'); if (pr && !pr.dataset.dirty && d.tunnel) pr.value = d.tunnel.protocol_configured || 'auto';
+  if (d.tunnel && d.tunnel.protocol) $('s-proto-state').textContent = '当前隧道用：'+d.tunnel.protocol+(d.tunnel.protocol!==d.tunnel.protocol_configured?'（看门狗已自动切换）':'');
   $('s-tt-state').textContent = (d.tunnel && d.tunnel.configured) ? '已保存过隧道令牌（不显示）。留空继续用它，填新的会替换。' : '还没有保存隧道令牌。';
   if (RESTART_AT) {
     const since = (Date.now() - RESTART_AT) / 1000;
@@ -289,8 +294,8 @@ function paint(){
   $('tun-fields').hidden = SEL !== 'tunnel';
   $('save-bar').hidden = !NET_DIRTY;
 }
-function pick(m){ SEL = m; NET_DIRTY = (m !== CUR) || !!$('s-tt').value || !!$('s-pu').dataset.dirty; paint(); }
-function discard(){ NET_DIRTY=false; $('s-tt').value=''; delete $('s-pu').dataset.dirty; SEL=CUR; paint(); load(); }
+function pick(m){ SEL = m; NET_DIRTY = (m !== CUR) || !!$('s-tt').value || !!$('s-pu').dataset.dirty || !!$('s-proto').dataset.dirty; paint(); }
+function discard(){ NET_DIRTY=false; $('s-tt').value=''; delete $('s-pu').dataset.dirty; delete $('s-proto').dataset.dirty; SEL=CUR; paint(); load(); }
 function tab(w){ $('tab-have').classList.toggle('on', w==='have'); $('tab-auto').classList.toggle('on', w==='auto');
   $('pane-have').hidden = w!=='have'; $('pane-auto').hidden = w!=='auto'; $('save-bar').hidden = w==='auto' || !NET_DIRTY; }
 
@@ -347,10 +352,11 @@ async function saveNet(){
   if (SEL==='tunnel') { const t=$('s-tt').value.trim(), u=$('s-pu').value.trim();
     if(t && !/^eyJ/.test(t)){ flash('s-out','隧道令牌应以 eyJ 开头，请检查','err'); return; }
     if(u && !/^https:\/\//.test(u)){ flash('s-out','公网地址要以 https:// 开头','err'); return; }
-    if(t) b.tunnel_token=t; if(u) b.public_url=u; }
+    if(t) b.tunnel_token=t; if(u) b.public_url=u;
+    const pr=$('s-proto'); if(pr && pr.dataset.dirty) b.tunnel_protocol=pr.value; }
   let d; try { d = await api('/api/settings',{method:'POST',body:JSON.stringify(b)}); } catch(e){ flash('s-out','保存失败','err'); return; }
   if(d.error||d.status==='error'){ flash('s-out',d.error||'失败','err'); return; }
-  $('s-tt').value=''; NET_DIRTY = false; delete $('s-pu').dataset.dirty; paint();
+  $('s-tt').value=''; NET_DIRTY = false; delete $('s-pu').dataset.dirty; delete $('s-proto').dataset.dirty; paint();
   flash('s-out','已保存，正在重启…'); await restartNow();
 }
 async function restartNow(){
@@ -374,6 +380,7 @@ async function newToken(){
 function peek(id,b){ const e=$(id); const show=e.type==='password'; e.type=show?'text':'password'; b.textContent=show?'隐藏':'显示'; }
 document.querySelectorAll('.mode').forEach(e => e.addEventListener('click', () => pick(e.dataset.m)));
 $('s-pu').addEventListener('input',()=>{ $('s-pu').dataset.dirty='1'; pick(SEL); });
+$('s-proto').addEventListener('change',()=>{ $('s-proto').dataset.dirty='1'; pick(SEL); });
 $('s-tt').addEventListener('input',()=>pick(SEL));
 ['cf-token','cf-host'].forEach(id => $(id).addEventListener('input', () => { if ($('cf-out').classList.contains('err')) flash('cf-out',''); }));
 $('login-tok').addEventListener('keydown', e => { if (e.key==='Enter') login(); });

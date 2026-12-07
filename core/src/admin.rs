@@ -93,6 +93,8 @@ pub fn connection_info(s: &Settings, with_token: bool) -> Value {
             "running": events::TUNNEL_RUNNING.load(Ordering::Relaxed),
             "connections": conns,
             "restarts": events::TUNNEL_RESTARTS.load(Ordering::Relaxed),
+            "protocol_configured": if s.tunnel_protocol.is_empty() { "auto".to_string() } else { s.tunnel_protocol.clone() },
+            "protocol": crate::net::effective_protocol(),
             "last_error": last_err.map(|e| e.chars().take(300).collect::<String>()),
         },
         "uptime_s": events::uptime(),
@@ -171,6 +173,13 @@ async fn settings_post(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, body: Byt
             return j(StatusCode::OK, json!({"status": "error", "error": "net must be local, lan or tunnel"}));
         }
         changes.push(("net", Some(n.to_string())));
+    }
+    if let Some(p) = a.get("tunnel_protocol").and_then(Value::as_str) {
+        let p = p.trim().to_lowercase();
+        if !["", "auto", "quic", "http2"].contains(&p.as_str()) {
+            return j(StatusCode::OK, json!({"status": "error", "error": "tunnel_protocol must be auto, quic or http2"}));
+        }
+        changes.push(("tunnel_protocol", if p.is_empty() || p == "auto" { None } else { Some(p) }));
     }
     if let Some(t) = a.get("tunnel_token").and_then(Value::as_str) {
         let t = t.trim();

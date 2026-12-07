@@ -272,7 +272,7 @@ gradle --no-daemon assembleRelease assembleDebug
    - 安装 `test-debug.apk` → 授权通知 → 启动 `MainActivity` → 轮询等待 `files/logs/admin.key`；
    - 校验 `/health`、`401` 无密钥拦截、`run_command`（确认以 `u0_a*` 运行且 `$HOME` 正确）、`connection_info`、`lan_scan`、`http_request`；
    - 用内嵌 `libcloudflared.so` 起一条临时 Quick Tunnel 验证从公网 `trycloudflare.com` 穿透到手机 `/health` 与 `/mcp`；
-   - 新增：`tcp_probe`、`dns_lookup`；`adb_pair` 能在沙盒内生成主机密钥；Quick Tunnel 遇 trycloudflare 429 限流重试 3 次后只跳过公网这一段（告警，不判失败）；`run_command` 的子进程环境里没有 `SHELLGATE_TOKEN`/`TUNNEL_TOKEN`；`rm -rf` 返回 `confirmation_required` 且目录仍在；带令牌/admin key 的请求头、正文、SSH 密码、ADB 配对码不进 `audit.jsonl`；`lan_scan` 返回 `adb_services`；隧道外访问 `/admin/` 为 404；WebView 无 `ERR_CLEARTEXT_NOT_PERMITTED`；隧道模式（假令牌）`/proc/net/tcp` 只见 `127.0.0.1:8790`，看门狗把 `tunnel_protocol=http2` 写回配置；
+   - 新增：`tcp_probe`、`dns_lookup`；`adb_pair` 能在沙盒内生成主机密钥；Quick Tunnel 遇 trycloudflare 429 限流重试 3 次后只跳过公网这一段（告警，不判失败）；`run_command` 的子进程环境里没有 `SHELLGATE_TOKEN`/`TUNNEL_TOKEN`；`rm -rf` 返回 `confirmation_required` 且目录仍在；带令牌/admin key 的请求头、正文、SSH 密码、ADB 配对码不进 `audit.jsonl`；`lan_scan` 返回 `adb_services`；隧道外访问 `/admin/` 为 404；WebView 无 `ERR_CLEARTEXT_NOT_PERMITTED`；隧道模式（假令牌）`127.0.0.1:8790` 能连、本机 Wi-Fi 地址的 8790 连不上（Android 10+ 应用读不了 `/proc/net/tcp`，改用 `tcp_probe` 实测），看门狗把 `tunnel_protocol=http2` 写回配置；
    - 测试 `/api/restart` 原地 `reexec` 恢复，以及切回桌面后的后台保活。
 
 ---

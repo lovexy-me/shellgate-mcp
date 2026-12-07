@@ -115,10 +115,16 @@ curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http
 curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo
 sleep 6
 curl -sf http://127.0.0.1:18790/health; echo
-TCP=$(adb shell run-as $P cat /proc/net/tcp /proc/net/tcp6 | tr -d '\r')
-echo "$TCP" | grep ':2256 ' | head
-echo "$TCP" | grep -q '0100007F:2256 '
-absent -E '(00000000|00000000000000000000000000000000):2256 ' <<<"$TCP"
+# apps cannot read /proc/net/tcp on Android 10+, so test it functionally:
+# loopback answers, the emulator's own Wi-Fi address does not
+LANIP=$(curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | grep -o '"lan_ip":"[0-9.]*"' | cut -d'"' -f4)
+echo "lan_ip=$LANIP"
+test -n "$LANIP"
+mcp tcp_probe '{"host":"127.0.0.1","port":8790,"count":2,"interval_ms":0}' | grep -q '"ok\\*":2'
+LANP=$(mcp tcp_probe "{\"host\":\"$LANIP\",\"port\":8790,\"count\":2,\"interval_ms\":0,\"timeout_ms\":1000}" || true)
+echo "$LANP" | head -c 300; echo
+grep -q '"ok\\*":0' <<<"$LANP"
+echo "tunnel mode listens on loopback only"
 ok=
 for i in $(seq 1 60); do
   adb shell run-as $P cat files/shellgate.env | tr -d '\r' | grep -q '^tunnel_protocol=http2' && { ok=1; break; }; sleep 3

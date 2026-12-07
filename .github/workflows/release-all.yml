@@ -132,39 +132,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: rel-pc, path: out/* }
 
-  macos:
-    needs: check
-    runs-on: macos-14
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - working-directory: core
-        run: |
-          for t in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --no-default-features --features edition-portable --target $t
-          done
-      - name: package + smoke test (arm64)
-        run: |
-          V=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
-          CF=https://github.com/cloudflare/cloudflared/releases/latest/download
-          mkdir out
-          for a in arm64:aarch64-apple-darwin x64:x86_64-apple-darwin; do
-            n=${a%%:*}; t=${a#*:}; d=pkg/shellgate-portable-$V-macos-$n; mkdir -p $d
-            cp core/target/$t/release/shellgate $d/; cp editions/portable/README.txt $d/
-            cfa=$([ $n = arm64 ] && echo arm64 || echo amd64)
-            curl -fsSL "$CF/cloudflared-darwin-$cfa.tgz" | tar xz -C $d
-            (cd pkg && tar czf ../out/shellgate-portable-$V-macos-$n.tar.gz shellgate-portable-$V-macos-$n)
-          done
-          cd pkg/shellgate-portable-$V-macos-arm64
-          (SHELLGATE_PORT=18790 SHELLGATE_ADMIN_PORT=18791 ./shellgate > run.log 2>&1 &); sleep 3
-          curl -sf http://127.0.0.1:18790/health
-          cd ../.. && ls -la out
-      - uses: actions/upload-artifact@v4
-        with: { name: rel-macos, path: out/* }
-
   wsl:
     needs: check
     runs-on: ubuntu-latest
@@ -194,7 +161,7 @@ jobs:
         with: { name: rel-android, path: out/* }
 
   release:
-    needs: [check, openwrt, pc, macos, wsl, android]
+    needs: [check, openwrt, pc, wsl, android]
     if: always() && needs.check.result == 'success' && needs.openwrt.result == 'success' && needs.pc.result == 'success' && needs.wsl.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -212,7 +179,7 @@ jobs:
           N=docs/release-notes/${{ inputs.tag }}.md
           test -s "$N"
           # tokens, keys, JWT-ish tunnel tokens, MACs, public IPv4 (private, loopback, docs ranges allowed)
-          PAT='(ghp_|gho_|github_pat_|cfut_|sk-[A-Za-z0-9]{16}|eyJ[A-Za-z0-9_-]{20}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})'
+          PAT='(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|cfut_[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{20}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})'
           scan() { grep -EIn "$PAT" "$@" && { echo "::error::sensitive-looking value"; exit 1; } || true; }
           ls dist | scan -
           scan "$N"

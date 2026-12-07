@@ -204,7 +204,8 @@ def test_tunnel_mode_passes_token_by_env(tmp_path):
         assert "args=tunnel --no-autoupdate run" in text and "tok=set" in text
         assert tunnel_value not in text
         assert "net=tunnel" in (tmp_path / "server.log").read_text()
-        assert "127.0.0.1" in (tmp_path / "server.log").read_text()
+        # mode 3 (本机+局域网+隧道) listens on every interface
+        assert "http://0.0.0.0:" in (tmp_path / "server.log").read_text()
     finally:
         proc.terminate()
         proc.wait(5)

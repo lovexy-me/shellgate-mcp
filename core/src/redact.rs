@@ -334,6 +334,10 @@ pub fn for_settings(settings: &crate::config::Settings, enabled: bool) -> Redact
     }
     Redactor::new(enabled, &domains)
         .with_secrets(&[settings.token.clone(), settings.tunnel_token.clone()])
+        .with_secret_files(if settings.state_dir.trim().is_empty() { vec![] } else {
+            let d = std::path::Path::new(&settings.state_dir);
+            vec![d.join("admin.key"), d.join("a11y.json")]
+        })
         .with_pii(settings.redact_pii)
 }
 
@@ -353,6 +357,40 @@ pub struct Redactor {
     secrets: Vec<String>,
     /// personal data rules (email, CN mobile, IMEI, serial, SSID); SHELLGATE_REDACT_PII=0 turns them off
     pii: bool,
+    /// private files whose secret values appear later (admin.key, the Android a11y.json bridge
+    /// secret, the adb key dir's pairing state): re-read when their mtime changes, always masked
+    secret_files: Vec<std::path::PathBuf>,
+    file_secrets: std::sync::Mutex<(Vec<Option<std::time::SystemTime>>, Vec<String>)>,
+}
+
+/// Secret-looking values inside a private file: the whole trimmed text when it is one token,
+/// and every JSON string value under a key that names a secret.
+fn secrets_in_file(text: &str) -> Vec<String> {
+    let t = text.trim();
+    let mut out = vec![];
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(m) => for (k, x) in m {
+                    let k = k.to_lowercase();
+                    if let serde_json::Value::String(s) = x {
+                        if ["secret", "key", "token", "password", "code"].iter().any(|n| k.contains(n)) {
+                            out.push(s.clone());
+                        }
+                    } else {
+                        walk(x, out);
+                    }
+                },
+                serde_json::Value::Array(a) => for x in a { walk(x, out) },
+                _ => {}
+            }
+        }
+        walk(&v, &mut out);
+    } else if !t.is_empty() && !t.contains(char::is_whitespace) {
+        out.push(t.to_string());
+    }
+    out.retain(|x| x.len() >= 12);
+    out
 }
 
 impl Redactor {
@@ -368,7 +406,7 @@ impl Redactor {
             let alts: Vec<String> = suffixes.iter().map(|s| regex::escape(s)).collect();
             Regex::new(&format!(r"(?i)(?:[A-Za-z0-9-]+\.)*(?:{})", alts.join("|"))).unwrap()
         });
-        Self { enabled, domain, secrets: Vec::new(), pii: true }
+        Self { enabled, domain, secrets: Vec::new(), pii: true, secret_files: Vec::new(), file_secrets: Default::default() }
     }
 
     pub fn with_secrets(mut self, secrets: &[String]) -> Self {
@@ -378,6 +416,31 @@ impl Redactor {
         v.sort_by(|a, b| b.len().cmp(&a.len()));
         self.secrets = v;
         self
+    }
+
+    /// Mask the secret values held in these private files (read lazily, refreshed on change).
+    pub fn with_secret_files(mut self, files: Vec<std::path::PathBuf>) -> Self {
+        self.secret_files = files;
+        self
+    }
+
+    fn current_file_secrets(&self) -> Vec<String> {
+        if self.secret_files.is_empty() {
+            return vec![];
+        }
+        let mtimes: Vec<Option<std::time::SystemTime>> = self.secret_files.iter()
+            .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).collect();
+        let mut g = self.file_secrets.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != mtimes {
+            let mut v: Vec<String> = self.secret_files.iter()
+                .filter_map(|p| std::fs::read_to_string(p).ok())
+                .flat_map(|t| secrets_in_file(&t)).collect();
+            v.sort();
+            v.dedup();
+            v.sort_by(|a, b| b.len().cmp(&a.len()));
+            *g = (mtimes, v);
+        }
+        g.1.clone()
     }
 
     pub fn with_pii(mut self, on: bool) -> Self {
@@ -417,7 +480,8 @@ impl Redactor {
         }
         let r = rx();
         let mut t = sub(&r.pem, text, |_, _| { c.hit("key"); Some("<key>".into()) });
-        for sec in &self.secrets {
+        let dynamic = self.current_file_secrets();
+        for sec in self.secrets.iter().chain(dynamic.iter()) {
             let n = t.matches(sec.as_str()).count();
             if n > 0 {
                 for _ in 0..n { c.hit("secret"); }
@@ -940,5 +1004,27 @@ mod tests {
         let r = Redactor::new(true, &[]).with_pii(false).with_secrets(&["short".to_string()]);
         let s = "mail alice@gmail.com tel 13812345678 SSID: Home-5G a short word";
         assert_eq!(r.text(s, &mut Counts::default()), s);
+    }
+
+    #[test]
+    fn secret_files_masked_and_refreshed() {
+        let dir = std::env::temp_dir().join(format!("sg-secfile-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let key = dir.join("admin.key");
+        let a11y = dir.join("a11y.json");
+        std::fs::write(&key, "0123456789abcdef0123456789abcdef01234567").unwrap();
+        std::fs::write(&a11y, r#"{"port":40123,"secret":"a11ysecretvalue000111222333444555666777888999"}"#).unwrap();
+        let r = Redactor::new(true, &[]).with_secret_files(vec![key.clone(), a11y.clone()]);
+        let mut c = Counts::default();
+        let out = r.text("k=0123456789abcdef0123456789abcdef01234567 s a11ysecretvalue000111222333444555666777888999 port 40123", &mut c);
+        assert!(!out.contains("0123456789abcdef0123456789abcdef01234567"), "{out}");
+        assert!(!out.contains("a11ysecretvalue000111222333444555666777888999"), "{out}");
+        assert!(out.contains("40123"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&key, "fedcba9876543210fedcba9876543210fedcba98").unwrap();
+        let _ = std::fs::File::options().write(true).open(&key).and_then(|f| f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)));
+        let out = r.text("new fedcba9876543210fedcba9876543210fedcba98", &mut c);
+        assert!(!out.contains("fedcba9876543210fedcba9876543210fedcba98"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "shellgate"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "ShellGate MCP server for OpenWrt / embedded Linux / Windows (Ventoy rescue stick): a single static binary"
 license = "MIT"
@@ -20,6 +20,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # desktop tools: PNG deflate and JPEG (pure Rust, small)
 miniz_oxide = "0.8"
 jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
+# jump-box tools (excluded from edition-openwrt): pure-Rust ADB + SSH
+libadb = { version = "0.9", default-features = false, features = ["tokio", "host-keys", "tls", "pairing"], optional = true }
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -37,14 +40,16 @@ desktop = ["dep:windows"]                # Windows desktop tools (UIA, screensho
 net-tools = ["dep:ureq", "dep:rustls"]   # lan_scan + http_request + the Cloudflare setup API
 admin-lite = []                          # local admin web page: status, settings, logs (no Cloudflare wizard, no https client)
 admin = ["admin-lite", "net-tools"]      # admin page plus the Cloudflare wizard
+adb = ["dep:libadb", "net-tools"]        # pure-Rust ADB client (TCP 5555 + Android 11+ SPAKE2 pairing / STLS TLS 1.3)
+ssh-jump = ["dep:russh"]                 # pure-Rust SSH jump client (ring backend; excluded from OpenWrt)
 # Editions: one per scenario, each with its own config, docs and release tag (see editions/*/README.md)
-edition-openwrt = ["admin-lite"]                       # routers: small, no ventoy/desktop/https; lite admin page
-edition-pe = ["ventoy", "download", "desktop", "admin"] # WinPE / Windows rescue stick
+edition-openwrt = ["admin-lite"]                       # routers: small, no ventoy/desktop/https/adb/ssh-jump; lite admin page
+edition-pe = ["ventoy", "download", "desktop", "admin", "adb", "ssh-jump"] # WinPE / Windows rescue stick
 edition-linux = ["ventoy", "download", "admin"]        # WSL2 / Linux hosts, rescue Linux on the stick
-edition-android = ["admin"]                            # Android phone jump box: tunnel + admin + lan tools
-edition-portable = ["ventoy", "download", "desktop", "admin"] # self-configuring PC build (Windows/Linux zip)
+edition-android = ["admin", "adb", "ssh-jump"]         # Android phone jump box: tunnel + admin + lan + adb + ssh tools
+edition-portable = ["ventoy", "download", "desktop", "admin", "adb", "ssh-jump"] # self-configuring PC build (Windows/Linux zip)
 # `cargo build` with no flags builds everything (used by the tests)
-default = ["ventoy", "download", "desktop", "admin"]
+default = ["ventoy", "download", "desktop", "admin", "adb", "ssh-jump"]
 
 [profile.release]
 opt-level = "z"
@@ -52,3 +57,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 2
+
+[profile.dev.package.rsa]
+opt-level = 2

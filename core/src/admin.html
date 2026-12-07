@@ -129,9 +129,9 @@
 <div class="sec-t">网络</div>
 <div class="card">
   <div class="modes" id="modes">
-    <div class="mode" data-m="local"><div class="r"></div><div><b>仅本机</b><span>最安全，只有这台设备自己能连</span></div></div>
-    <div class="mode" data-m="lan"><div class="r"></div><div><b>局域网</b><span>同一 Wi-Fi 下的电脑直接连</span></div></div>
-    <div class="mode" data-m="tunnel"><div class="r"></div><div><b>外网（Cloudflare 隧道）</b><span>在任何地方都能连，需要自己的域名</span></div></div>
+    <div class="mode" data-m="local"><div class="r"></div><div><b>本机</b><span>只监听 127.0.0.1，只有这台设备自己能连</span></div></div>
+    <div class="mode" data-m="lan"><div class="r"></div><div><b>本机+局域网</b><span>监听 0.0.0.0，同一 Wi-Fi 下的设备直接连（要令牌），不开隧道</span></div></div>
+    <div class="mode" data-m="tunnel"><div class="r"></div><div><b>本机+局域网+隧道</b><span>在上一档基础上再开 Cloudflare 隧道，任何地方都能连</span></div></div>
   </div>
 
   <div id="tun-fields" hidden>
@@ -143,6 +143,9 @@
       <div class="hint" id="s-tt-state"></div>
       <label>公网地址</label>
       <input id="s-pu" autocomplete="off" placeholder="https://xxx.你的域名">
+      <label for="s-proto" style="display:block;margin-top:10px">隧道协议</label>
+      <select id="s-proto"><option value="auto">自动（默认，QUIC 不通会自动改用 HTTP/2）</option><option value="http2">HTTP/2（TCP 7844，家里路由器有代理时更稳）</option><option value="quic">QUIC（UDP 7844）</option></select>
+      <div class="hint" id="s-proto-state"></div>
       <div class="hint">在隧道的「公共主机名」里，服务填 <span class="mono">http://127.0.0.1:<span id="port">8790</span></span></div>
     </div>
 
@@ -228,16 +231,17 @@ function status(d){
   const t = d.tunnel || {}, n = d.net;
   let cls='', title='', desc='';
   if (n==='tunnel') {
-    if (t.running && t.connections>0) { title='在线 · 外网可连'; desc=d.public_url||''; }
+    if (t.running && t.connections>0) { title='在线 · 本机+局域网+隧道'; desc=d.public_url||''; }
     else if (t.running) { cls='warn'; title='正在连接隧道…'; desc=why(t.last_error) || '通常十几秒内连上'; }
     else { cls='bad'; title='隧道没连上'; desc=why(t.last_error) || '隧道程序没在运行'; }
-  } else if (n==='lan') { title='在线 · 局域网'; desc=d.lan_url || d.lan_ip || ''; }
-  else { title='在线 · 仅本机'; desc=d.local_url; }
+  } else if (n==='lan') { title='在线 · 本机+局域网'; desc=d.lan_url || d.lan_ip || ''; }
+  else { title='在线 · 本机'; desc=d.local_url; }
   $('dot').className='dot '+cls; $('st-title').textContent=title; $('st-desc').textContent=desc;
   const chips=['运行 '+fmtDur(d.uptime_s)];
   if (d.lan_ip) chips.push('局域网 '+d.lan_ip);
-  if (n==='tunnel' && t.connections>0) chips.push(t.connections+' 条隧道连接');
-  if (t.restarts>0 && n==='tunnel') chips.push('隧道重启 '+t.restarts+' 次');
+  if (d.lan_url && n==='tunnel') chips.push('局域网直连 '+d.lan_url);
+  if (n!=='lan' && n!=='local' && t.connections>0) chips.push(t.connections+' 条隧道连接');
+  if (t.restarts>0 && n!=='lan' && n!=='local') chips.push('隧道重启 '+t.restarts+' 次');
   $('chips').innerHTML = chips.map(c=>'<span class="chip">'+esc(c)+'</span>').join('');
 }
 
@@ -266,6 +270,8 @@ async function load() {
   showTok();
   if (!NET_DIRTY) { SEL = CUR; paint(); }
   const pu = $('s-pu'); if (document.activeElement !== pu && !pu.dataset.dirty) pu.value = (d.public_url || '').replace(/\/mcp$/, '');
+  const pr = $('s-proto'); if (pr && !pr.dataset.dirty && d.tunnel) pr.value = d.tunnel.protocol_configured || 'auto';
+  if (d.tunnel && d.tunnel.protocol) $('s-proto-state').textContent = '当前隧道用：'+d.tunnel.protocol+(d.tunnel.protocol!==d.tunnel.protocol_configured?'（看门狗已自动切换）':'');
   $('s-tt-state').textContent = (d.tunnel && d.tunnel.configured) ? '已保存过隧道令牌（不显示）。留空继续用它，填新的会替换。' : '还没有保存隧道令牌。';
   if (RESTART_AT) {
     const since = (Date.now() - RESTART_AT) / 1000;
@@ -277,7 +283,7 @@ async function load() {
   const ev = $('events'), atEnd = ev.scrollTop + ev.clientHeight >= ev.scrollHeight - 20;
   ev.textContent = log; if (atEnd) ev.scrollTop = ev.scrollHeight;
 }
-function modeName(m){ return {local:'仅本机', lan:'局域网', tunnel:'外网隧道'}[m] || m; }
+function modeName(m){ return {local:'本机', lan:'本机+局域网', tunnel:'本机+局域网+隧道'}[m] || m; }
 function showTok(){
   $('st-tok').textContent = !TOK ? '—' : (TOK_SHOWN ? TOK : '•••••••• '+TOK.slice(-4));
   $('tok-btn').textContent = TOK_SHOWN ? '隐藏' : '显示';
@@ -289,8 +295,8 @@ function paint(){
   $('tun-fields').hidden = SEL !== 'tunnel';
   $('save-bar').hidden = !NET_DIRTY;
 }
-function pick(m){ SEL = m; NET_DIRTY = (m !== CUR) || !!$('s-tt').value || !!$('s-pu').dataset.dirty; paint(); }
-function discard(){ NET_DIRTY=false; $('s-tt').value=''; delete $('s-pu').dataset.dirty; SEL=CUR; paint(); load(); }
+function pick(m){ SEL = m; NET_DIRTY = (m !== CUR) || !!$('s-tt').value || !!$('s-pu').dataset.dirty || !!$('s-proto').dataset.dirty; paint(); }
+function discard(){ NET_DIRTY=false; $('s-tt').value=''; delete $('s-pu').dataset.dirty; delete $('s-proto').dataset.dirty; SEL=CUR; paint(); load(); }
 function tab(w){ $('tab-have').classList.toggle('on', w==='have'); $('tab-auto').classList.toggle('on', w==='auto');
   $('pane-have').hidden = w!=='have'; $('pane-auto').hidden = w!=='auto'; $('save-bar').hidden = w==='auto' || !NET_DIRTY; }
 
@@ -337,20 +343,21 @@ async function cf(action){
     $('cf-out').innerHTML = html; $('cf-out').className='msg';
     return;
   }
-  if(action==='remove'){ flash('cf-out','已删除隧道，切回仅本机，正在重启…','good'); await restartNow(); return; }
+  if(action==='remove'){ flash('cf-out','已删除隧道，切回本机，正在重启…','good'); await restartNow(); return; }
   $('cf-out').innerHTML = '<span class="good">隧道已建立：</span><span class="mono">'+esc(d.mcp_url)+'</span><div class="hint">正在重启生效…</div>';
   await restartNow();
 }
 async function saveNet(){
-  if (REMOTE && SEL!=='lan' && !confirm('切换到「'+modeName(SEL)+'」后，局域网里的设备（包括这台）就打不开这个页面了，只能在那台机器上改回来。继续？')) return;
+  if (REMOTE && SEL==='local' && !confirm('切换到「'+modeName(SEL)+'」后，局域网里的设备（包括这台）就打不开这个页面了，只能在那台机器上改回来。继续？')) return;
   const b = {net:SEL};
   if (SEL==='tunnel') { const t=$('s-tt').value.trim(), u=$('s-pu').value.trim();
     if(t && !/^eyJ/.test(t)){ flash('s-out','隧道令牌应以 eyJ 开头，请检查','err'); return; }
     if(u && !/^https:\/\//.test(u)){ flash('s-out','公网地址要以 https:// 开头','err'); return; }
-    if(t) b.tunnel_token=t; if(u) b.public_url=u; }
+    if(t) b.tunnel_token=t; if(u) b.public_url=u;
+    const pr=$('s-proto'); if(pr && pr.dataset.dirty) b.tunnel_protocol=pr.value; }
   let d; try { d = await api('/api/settings',{method:'POST',body:JSON.stringify(b)}); } catch(e){ flash('s-out','保存失败','err'); return; }
   if(d.error||d.status==='error'){ flash('s-out',d.error||'失败','err'); return; }
-  $('s-tt').value=''; NET_DIRTY = false; delete $('s-pu').dataset.dirty; paint();
+  $('s-tt').value=''; NET_DIRTY = false; delete $('s-pu').dataset.dirty; delete $('s-proto').dataset.dirty; paint();
   flash('s-out','已保存，正在重启…'); await restartNow();
 }
 async function restartNow(){
@@ -374,6 +381,7 @@ async function newToken(){
 function peek(id,b){ const e=$(id); const show=e.type==='password'; e.type=show?'text':'password'; b.textContent=show?'隐藏':'显示'; }
 document.querySelectorAll('.mode').forEach(e => e.addEventListener('click', () => pick(e.dataset.m)));
 $('s-pu').addEventListener('input',()=>{ $('s-pu').dataset.dirty='1'; pick(SEL); });
+$('s-proto').addEventListener('change',()=>{ $('s-proto').dataset.dirty='1'; pick(SEL); });
 $('s-tt').addEventListener('input',()=>pick(SEL));
 ['cf-token','cf-host'].forEach(id => $(id).addEventListener('input', () => { if ($('cf-out').classList.contains('err')) flash('cf-out',''); }));
 $('login-tok').addEventListener('keydown', e => { if (e.key==='Enter') login(); });

@@ -15,8 +15,8 @@ use serde_json::Value;
 
 pub const ORDER: &[&str] = &["ip", "ipv6", "mac", "key", "token", "uuid", "secret", "domain", "pii"];
 const SECRET_NAMES: &str = "password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key\
-|preshared[_-]?key|wpapsk[0-9]{0,2}|psk_keys|psk[0-9]{1,2}|psk|authorization|bearer|keys|key";
-const NEED_SEP: &[&str] = &["key", "token", "psk", "secret", "bearer"];
+|preshared[_-]?key|wpapsk[0-9]{0,2}|psk_keys|psk[0-9]{1,2}|psk|authorization|bearer|keys|key|pass";
+const NEED_SEP: &[&str] = &["key", "token", "psk", "secret", "bearer", "pass"];
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct Counts(pub BTreeMap<&'static str, usize>);
@@ -121,6 +121,7 @@ const EXTRA_SPEC: &[ExtraSpec] = &[
     ("secret_flag", concat!(r"(?im)(?:^|[ \t])--?(?:password|passwd|pass|pwd|token|secret|api-?key|auth-?key|access-?token",
         r"|psk|cookie|http-password|ftp-password|proxy-password|tunnel-token)(?:[ \t]+|=)",
         r#"([^\s'"<-][^\s'"]*|'[^'\n]*'|"[^"\n]*")"#), 1, "=", "secret", None, None, false),
+    ("udp_tunnel_key", r#"(?im)\b(?:udp2raw\w*|speederv2\w*|tinyvpn\w*|tinyfecvpn\w*)\b[^\n]*?[ \t](?:-k|--key)(?:[ \t]+|=)([^\s'"<-][^\s'"]*|'[^'\n]*'|"[^"\n]*")"#, 1, "=", "secret", None, None, false),
     ("wifi_conf", concat!(r"(?im)^([ \t]*(?:WPAPSK[0-9]*|WPA_PSK[0-9]*|PSK_KEYS|RADIUS_Key[0-9]*|WEP_?KEY[0-9_]*",
         r"|Key[1-4]Str[0-9]*|sae_password|wpa_passphrase|wpa_psk)[ \t]*=[ \t]*)([^\r\n]+)"), 2, "<x>", "secret", None, None, false),
     ("netsh_key", r"(?im)^([ \t]*(?:Key Content|关键内容|密钥内容)[ \t]*:[ \t]*)([^\r\n]+)", 2, "<x>", "secret", None, None, false),
@@ -570,7 +571,9 @@ impl Redactor {
         t = sub(&r.ipv4, &t, |m, s| {
             let m0 = m.get(0).unwrap();
             let b = before(s, m0.start());
-            if is_alnum(b) || is_in(b, "._") {
+            // a glued CLI flag like -r1.2.3.4:4096 (udp2raw/speederv2) still counts as an address
+            let flag_glued = b.is_some_and(|c| c.is_ascii_alphabetic()) && m0.start() >= 2 && before(s, m0.start() - 1) == Some('-');
+            if (is_alnum(b) && !flag_glued) || is_in(b, "._") {
                 return None;
             }
             let a = after(s, m0.end());

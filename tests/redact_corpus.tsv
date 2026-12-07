@@ -102,3 +102,10 @@ url path ip	curl https://api.example.net/lookup/8.8.4.4	curl https://api.example
 ssh public	ssh root@23.4.5.6 -p 22	ssh root@<ip> -p 22
 long seg	/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/8.8.8.8	/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/<ip>
 ua at start	Agent/23.4.5.6	Agent/23.4.5.6
+udp2raw key + glued ip	udp2raw -c -l0.0.0.0:3333 -r8.8.8.8:4096 -k "pw-udp2raw-1" --raw-mode faketcp	udp2raw -c -l0.0.0.0:3333 -r<ip>:4096 -k "<x>" --raw-mode faketcp
+speederv2 key	/tmp/speederv2_arm -c -l0.0.0.0:3334 -r1.1.1.1:4097 -k spTESTpw -f20:10	/tmp/speederv2_arm -c -l0.0.0.0:3334 -r<ip>:4097 -k <x> -f20:10
+speederv2 key=	speederv2 -s -l0.0.0.0:123 --key=abcTEST	speederv2 -s -l0.0.0.0:123 --key=<x>
+pass colon	login pass: Hunter3TEST	login pass: <x>
+bypass not secret	bypass: on	bypass: on
+glued private ip kept	speederv2 -s -l0.0.0.0:123 -r127.0.0.1:58686 -f 20:10	speederv2 -s -l0.0.0.0:123 -r127.0.0.1:58686 -f 20:10
+curl -k untouched	curl -k https://x.example.org/a	curl -k https://x.example.org/a

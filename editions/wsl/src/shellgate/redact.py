@@ -18,9 +18,9 @@ from typing import Any, Callable
 ORDER = ("ip", "ipv6", "mac", "key", "token", "uuid", "secret", "domain", "pii")
 
 _SECRET_NAMES = (r"password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key"
-                 r"|preshared[_-]?key|wpapsk[0-9]{0,2}|psk_keys|psk[0-9]{1,2}|psk|authorization|bearer|keys|key")
+                 r"|preshared[_-]?key|wpapsk[0-9]{0,2}|psk_keys|psk[0-9]{1,2}|psk|authorization|bearer|keys|key|pass")
 
-_NEED_SEP = {"key", "token", "psk", "secret", "bearer"}
+_NEED_SEP = {"key", "token", "psk", "secret", "bearer", "pass"}
 
 _PEM = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _KV = re.compile(
@@ -79,6 +79,7 @@ _EXTRA_SPEC = [
     ("secret_flag", r"(?im)(?:^|[ \t])--?(?:password|passwd|pass|pwd|token|secret|api-?key|auth-?key|access-?token"
                     r"|psk|cookie|http-password|ftp-password|proxy-password|tunnel-token)(?:[ \t]+|=)"
                     r"([^\s'\"<-][^\s'\"]*|'[^'\n]*'|\"[^\"\n]*\")", 1, "=", "secret", None, None, False),
+    ("udp_tunnel_key", r"(?im)\b(?:udp2raw\w*|speederv2\w*|tinyvpn\w*|tinyfecvpn\w*)\b[^\n]*?[ \t](?:-k|--key)(?:[ \t]+|=)([^\s'\"<-][^\s'\"]*|'[^'\n]*'|\"[^\"\n]*\")", 1, "=", "secret", None, None, False),
     ("wifi_conf", r"(?im)^([ \t]*(?:WPAPSK[0-9]*|WPA_PSK[0-9]*|PSK_KEYS|RADIUS_Key[0-9]*|WEP_?KEY[0-9_]*"
                   r"|Key[1-4]Str[0-9]*|sae_password|wpa_passphrase|wpa_psk)[ \t]*=[ \t]*)([^\r\n]+)", 2, "<x>", "secret", None, None, False),
     ("netsh_key", r"(?im)^([ \t]*(?:Key Content|关键内容|密钥内容)[ \t]*:[ \t]*)([^\r\n]+)", 2, "<x>", "secret", None, None, False),
@@ -290,7 +291,10 @@ class Redactor:
         text = _sub(_UUID, text, uuid)
 
         def ip4(m: re.Match[str], t: str) -> str | None:
-            if _before(t, m.start()) in _ALNUM | {".", "_"}:
+            b = _before(t, m.start())
+            # a glued CLI flag like -r1.2.3.4:4096 (udp2raw/speederv2) still counts as an address
+            flag_glued = b.isalpha() and b.isascii() and m.start() >= 2 and _before(t, m.start() - 1) == "-"
+            if (b in _ALNUM and not flag_glued) or b in {".", "_"}:
                 return None
             a = _after(t, m.end())
             if a == "." and _after(t, m.end() + 1) in "0123456789" and _after(t, m.end() + 1):

@@ -55,6 +55,17 @@ pub async fn supervise_cloudflared(s: Settings) {
         };
         let mut c = platform::new_command(&bin);
         c.args(["tunnel", "--no-autoupdate"]);
+        // Transport protocol pin (env tunnel_protocol=quic|http2|auto). cloudflared's default
+        // (auto) starts on QUIC and never demotes mid-session when a home router starts
+        // blackholing UDP, which shows up as tunnel flapping (502/530); the panel watchdog
+        // rotates this value on repeated failures and it persists in the env file.
+        let proto = s.tunnel_protocol.trim().to_lowercase();
+        if matches!(proto.as_str(), "quic" | "http2" | "auto") {
+            c.arg("--protocol").arg(&proto);
+            ev(format!("tunnel mode: cloudflared protocol pinned to {proto}"));
+        } else if !proto.is_empty() {
+            ev(format!("tunnel mode: ignoring invalid tunnel_protocol {proto:?} (use quic, http2 or auto)"));
+        }
         if no_system_resolv_conf() {
             // Android has no /etc/resolv.conf, so Go's built-in resolver asks [::1]:53 and edge
             // discovery fails ("lookup _v2-origintunneld._tcp.argotunnel.com on [::1]:53 ...

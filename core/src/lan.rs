@@ -219,6 +219,129 @@ fn insecure_tls() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
+fn clean_host(host: &str) -> Result<String, String> {
+    let h = host.trim();
+    if h.is_empty() || h.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err("host must be a non-empty hostname or IP without whitespace".into());
+    }
+    Ok(h.to_string())
+}
+
+/// Repeated TCP connect probe to diagnose LAN/WAN jitter, latency spikes and loss.
+pub async fn tcp_probe(host: &str, port: u16, count: usize, interval_ms: u64, timeout_ms: u64) -> Result<Value, String> {
+    let host = clean_host(host)?;
+    if port == 0 {
+        return Err("port must be 1..=65535".into());
+    }
+    let count = count.clamp(1, 20);
+    let interval_ms = interval_ms.clamp(0, 2000);
+    let timeout_ms = timeout_ms.clamp(100, 5000);
+    let resolve_t0 = Instant::now();
+    let addr = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| format!("DNS lookup timed out for {host}:{port}"))?
+    .map_err(|e| format!("DNS lookup failed for {host}:{port}: {e}"))?
+    .next()
+    .ok_or_else(|| format!("no IP addresses resolved for {host}:{port}"))?;
+    let resolve_ms = resolve_t0.elapsed().as_millis() as u64;
+
+    let mut samples: Vec<Value> = Vec::with_capacity(count);
+    let mut rtts: Vec<f64> = Vec::with_capacity(count);
+    for i in 0..count {
+        if i > 0 && interval_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        }
+        let t0 = Instant::now();
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(addr)).await {
+            Ok(Ok(_)) => {
+                let ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+                rtts.push(ms);
+                samples.push(json!({"seq": i + 1, "ok": true, "rtt_ms": ms}));
+            }
+            Ok(Err(e)) => {
+                samples.push(json!({"seq": i + 1, "ok": false, "error": e.to_string()}));
+            }
+            Err(_) => {
+                samples.push(json!({"seq": i + 1, "ok": false, "error": "timeout"}));
+            }
+        }
+    }
+
+    let ok = rtts.len();
+    let loss_pct = (((count - ok) as f64 / count as f64) * 1000.0).round() / 10.0;
+    let (min_ms, avg_ms, p95_ms, max_ms, jitter_ms) = if rtts.is_empty() {
+        (Value::Null, Value::Null, Value::Null, Value::Null, Value::Null)
+    } else {
+        let mut sorted = rtts.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sum: f64 = sorted.iter().sum();
+        let avg = (sum / sorted.len() as f64 * 10.0).round() / 10.0;
+        let p95_idx = ((sorted.len() * 95).div_ceil(100)).saturating_sub(1).min(sorted.len() - 1);
+        let jitter = if rtts.len() > 1 {
+            let diffs: f64 = rtts.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+            ((diffs / (rtts.len() - 1) as f64) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        (json!(sorted[0]), json!(avg), json!(sorted[p95_idx]), json!(sorted[sorted.len() - 1]), json!(jitter))
+    };
+
+    Ok(json!({
+        "status": "ok",
+        "host": host,
+        "resolved_addr": addr.to_string(),
+        "resolve_ms": resolve_ms,
+        "port": port,
+        "sent": count,
+        "ok": ok,
+        "loss_pct": loss_pct,
+        "min_ms": min_ms,
+        "avg_ms": avg_ms,
+        "p95_ms": p95_ms,
+        "max_ms": max_ms,
+        "jitter_ms": jitter_ms,
+        "samples": samples,
+    }))
+}
+
+/// Time host DNS resolution via the system resolver and list resolved IPv4/IPv6 addresses.
+pub async fn dns_lookup(host: &str, port: u16) -> Result<Value, String> {
+    let host = clean_host(host)?;
+    if port == 0 {
+        return Err("port must be 1..=65535".into());
+    }
+    let t0 = Instant::now();
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| format!("DNS lookup timed out for {host}"))?
+    .map_err(|e| format!("DNS lookup failed for {host}: {e}"))?;
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    let mut ipv4: Vec<String> = vec![];
+    let mut ipv6: Vec<String> = vec![];
+    for a in addrs {
+        let s = a.ip().to_string();
+        match a.ip() {
+            IpAddr::V4(_) if !ipv4.contains(&s) => ipv4.push(s),
+            IpAddr::V6(_) if !ipv6.contains(&s) => ipv6.push(s),
+            _ => {}
+        }
+    }
+    Ok(json!({
+        "status": "ok",
+        "host": host,
+        "elapsed_ms": elapsed_ms,
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "count": ipv4.len() + ipv6.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +370,20 @@ mod tests {
         let v = scan(vec![Ipv4Addr::LOCALHOST], vec![port], 500, 8).await;
         assert_eq!(v["hosts_up"], 1);
         assert_eq!(v["hosts"][0]["open"][0]["port"], port);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_and_dns() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let res = tcp_probe("127.0.0.1", port, 3, 0, 500).await.unwrap();
+        assert_eq!(res["sent"], 3);
+        assert_eq!(res["ok"], 3);
+        assert_eq!(res["loss_pct"], 0.0);
+
+        let d = dns_lookup("localhost", 80).await.unwrap();
+        assert!(d["count"].as_u64().unwrap_or(0) >= 1);
+        assert!(dns_lookup("bad host", 80).await.is_err());
+        assert!(tcp_probe("127.0.0.1", 0, 1, 0, 100).await.is_err());
     }
 }

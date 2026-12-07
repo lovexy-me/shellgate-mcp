@@ -75,6 +75,8 @@ pub struct Settings {
     // ---- rescue stick (v0.3.0)
     pub net: NetMode,
     pub tunnel_token: String,
+    /// cloudflared transport protocol for tunnel mode: "quic" | "http2" | "auto"; empty = cloudflared default.
+    pub tunnel_protocol: String,
     pub cloudflared: String,
     pub mdns: bool,
     pub mdns_name: String,
@@ -101,7 +103,7 @@ impl Settings {
             extra_danger_patterns: vec![], audit_log: "/tmp/a".into(), audit_max_bytes: 1,
             default_timeout: 1, max_timeout: 1, max_output_bytes: 1, max_concurrent: 1, max_jobs: 1,
             confirm_ttl: 60, shell: platform::default_shell(), backup_on_write: true, env_file: String::new(),
-            redact: true, redact_domains: vec![], redact_pii: true, sudo_allow: vec![], net: NetMode::Local, tunnel_token: String::new(),
+            redact: true, redact_domains: vec![], redact_pii: true, sudo_allow: vec![], net: NetMode::Local, tunnel_token: String::new(), tunnel_protocol: String::new(),
             cloudflared: String::new(), mdns: false, mdns_name: "ventoy-rescue".into(), ventoy_root: String::new(),
             state_dir: String::new(), pe_network: true, desktop: false, admin_port: 0, public_url: String::new(),
         }
@@ -353,6 +355,7 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
         return Err("SHELLGATE_MODE must be 'full' or 'allowlist'".into());
     }
     let tunnel_token = get("SHELLGATE_TUNNEL_TOKEN", "");
+    let tunnel_protocol = get("SHELLGATE_TUNNEL_PROTOCOL", "");
     let net = match net_raw.as_str() {
         "" => if tunnel_token.is_empty() { NetMode::Local } else { NetMode::Tunnel },
         "local" | "localhost" | "loopback" => NetMode::Local,
@@ -363,7 +366,7 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
     if net == NetMode::Tunnel && !tunnel_token.is_empty() && looks_like_placeholder(&tunnel_token) {
         return Err("SHELLGATE_TUNNEL_TOKEN is still a template value".into());
     }
-    let default_host = if net == NetMode::Lan { "0.0.0.0" } else { "127.0.0.1" };
+    let default_host = if net == NetMode::Local { "127.0.0.1" } else { "0.0.0.0" };
 
     let h = platform::home();
     let cfg_dir = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -433,6 +436,7 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
         sudo_allow: get("SHELLGATE_SUDO_ALLOW", "").split(';').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect(),
         net,
         tunnel_token,
+        tunnel_protocol,
         cloudflared: get("SHELLGATE_CLOUDFLARED", ""),
         mdns: truthy(&get("SHELLGATE_MDNS", if net == NetMode::Lan { "1" } else { "0" })),
         mdns_name: get("SHELLGATE_MDNS_NAME", if cfg!(feature = "edition-pe") || cfg!(feature = "edition-linux") { "ventoy-rescue" } else { "shellgate" }).trim_end_matches(".local").to_string(),
@@ -440,9 +444,13 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
         state_dir: expand(&state_dir),
         pe_network: truthy(&get("SHELLGATE_PE_NETWORK", "1")),
         desktop: truthy(&get("SHELLGATE_DESKTOP", "0")),
-        admin_port: num("SHELLGATE_ADMIN_PORT", if cfg!(feature = "admin-lite") { 8791 } else { 0 }),
+        admin_port: num("SHELLGATE_ADMIN_PORT", default_admin_port()),
         public_url: get("SHELLGATE_PUBLIC_URL", "").trim_end_matches('/').to_string(),
     })
+}
+
+fn default_admin_port() -> u16 {
+    if cfg!(any(feature = "edition-openwrt", feature = "edition-android", feature = "edition-portable")) { 8791 } else { 0 }
 }
 
 /// Extra default allowed directories inside WinPE: the RAM drive X:\ (everything there is
@@ -486,6 +494,11 @@ token={token}
 
 # Cloudflare tunnel token (only for net=tunnel; cloudflared(.exe) next to shellgate or on PATH)
 #tunnel_token=
+
+# cloudflared transport protocol (only for net=tunnel): quic (UDP 7844, cloudflared default) |
+# http2 (TCP 7844, usually steadier on home broadband) | auto. The portable panel's watchdog
+# rotates this automatically when the tunnel keeps failing, and the value persists.
+#tunnel_protocol=http2
 
 # mDNS name announced in lan mode (http://ventoy-rescue.local:8790/mcp); set mdns=0 to disable
 #mdns_name=ventoy-rescue
@@ -558,5 +571,11 @@ mod tests {
         assert_eq!(winpe_extra_dirs(true, vec!["X:\\Windows\\TEMP".into()]), vec!["X:\\", "X:\\Windows\\TEMP"]);
         let d = dedup_dirs(vec!["X:\\Windows\\TEMP".into(), "x:\\windows\\temp\\".into(), "".into(), "X:\\".into()]);
         assert_eq!(d, vec!["X:\\Windows\\TEMP", "X:\\"]);
+    }
+
+    #[test]
+    fn default_admin_port_by_edition() {
+        let expected = if cfg!(any(feature = "edition-openwrt", feature = "edition-android", feature = "edition-portable")) { 8791 } else { 0 };
+        assert_eq!(default_admin_port(), expected);
     }
 }

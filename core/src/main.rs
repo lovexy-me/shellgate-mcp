@@ -3,6 +3,8 @@
 //! Implements the MCP Streamable HTTP transport in stateless JSON-response mode:
 //! every POST /mcp carries one JSON-RPC message (or a batch) and gets a JSON reply.
 
+#[cfg(feature = "adb")]
+mod adb;
 #[cfg(feature = "admin-lite")]
 mod admin;
 mod agent;
@@ -26,6 +28,8 @@ mod net;
 mod platform;
 mod policy;
 mod redact;
+#[cfg(feature = "ssh-jump")]
+mod ssh;
 mod sysops;
 mod tools;
 mod ventoy;
@@ -331,7 +335,9 @@ async fn run_agent(settings: config::Settings, v: Vec<String>) {
     };
     let app = Arc::new(App { policy, audit, jobs: Mutex::new(Default::default()), sem, redactor,
                              downloads: std::sync::Mutex::new(Default::default()), shot: std::sync::Mutex::new(None),
-                             agents: Mutex::new(Default::default()) });
+                             agents: Mutex::new(Default::default()),
+                             #[cfg(feature = "adb")]
+                             adb: Mutex::new(Default::default()) });
     let desk: agent::DesktopFn = { let app = app.clone(); Arc::new(move |n: &str, a: &serde_json::Value| app.desktop_local(n, a)) };
     if let Err(e) = agent::serve(agent_settings, v[1].clone(), std::path::PathBuf::from(&v[2]), Some(desk),
                                  move || agent::pid_alive(ppid)).await {
@@ -357,6 +363,21 @@ fn open_browser(url: &str) {
     }
 }
 
+/// The admin page must never be reachable through the Cloudflare tunnel: cloudflared
+/// always adds cf-ray / cf-connecting-ip headers, so any /admin request carrying
+/// one of them gets a plain 404. Local and LAN requests carry neither header.
+#[cfg(any(feature = "admin", feature = "admin-lite"))]
+async fn reject_tunneled(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.headers().contains_key("cf-ray") || req.headers().contains_key("cf-connecting-ip") {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
 #[allow(unused_variables)]
 async fn serve(settings: config::Settings, open_admin: bool) {
     events::mark_started();
@@ -365,7 +386,7 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         Err(e) => { eprintln!("bad listen address: {e}"); platform::pause_if_double_clicked(); std::process::exit(2) }
     };
     let net = settings.net;
-    if !addr.ip().is_loopback() && net != config::NetMode::Lan {
+    if !addr.ip().is_loopback() && net == config::NetMode::Local {
         eprintln!("WARNING: listening on {addr}; prefer 127.0.0.1 behind a tunnel, or set net=lan on purpose.");
     }
     let expected = format!("Bearer {}", settings.token).into_bytes();
@@ -383,7 +404,9 @@ async fn serve(settings: config::Settings, open_admin: bool) {
     };
     let app = Arc::new(App { policy, audit, jobs: Mutex::new(Default::default()), sem, redactor,
                              downloads: std::sync::Mutex::new(Default::default()), shot: std::sync::Mutex::new(None),
-                             agents: Mutex::new(Default::default()) });
+                             agents: Mutex::new(Default::default()),
+                             #[cfg(feature = "adb")]
+                             adb: Mutex::new(Default::default()) });
     let armed = guard::recover(&app.policy.settings.state_dir, &app.policy.settings.shell);
     if armed > 0 {
         eprintln!("guarded changes: {armed} pending rollback(s) re-armed");
@@ -395,12 +418,15 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         .route("/mcp", axum::routing::post(mcp_post).get(mcp_other).delete(mcp_other))
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(ctx);
-    // LAN devices can open the admin page at http://<ip>:<port>/admin (access token login); lan mode only,
-    // so it is never reachable through a Cloudflare tunnel.
-    #[cfg(feature = "admin-lite")]
-    let router = if net_settings.net == config::NetMode::Lan {
-        router.nest_service("/admin", admin::lan_router(&net_settings))
-    } else { router };
+    // The admin page lives on the main port at http://<host>:<port>/admin in every net mode
+    // (access token login): loopback in local mode, all interfaces in lan and tunnel modes.
+    // Requests arriving through the Cloudflare tunnel are rejected (see reject_tunneled):
+    // on the public side only /mcp is reachable, never the admin page.
+    #[cfg(any(feature = "admin", feature = "admin-lite"))]
+    let router = router.nest_service(
+        "/admin",
+        admin::lan_router(&net_settings).layer(axum::middleware::from_fn(reject_tunneled)),
+    );
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,

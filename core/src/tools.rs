@@ -31,6 +31,8 @@ pub struct App {
     pub shot: std::sync::Mutex<Option<(crate::desktop::Mapping, u64)>>,
     /// helper agents by kind ("session", "elevated"), see agent.rs
     pub agents: Mutex<HashMap<String, crate::agent::Endpoint>>,
+    #[cfg(feature = "adb")]
+    pub adb: Mutex<crate::adb::AdbState>,
 }
 
 #[cfg(unix)]
@@ -288,6 +290,10 @@ pub fn definitions() -> Value {
          "inputSchema": obj(json!({"targets": s("CIDR, range or address; comma-separate several (optional)"), "ports": s("comma-separated ports (optional)"), "timeout_ms": i("per-connection timeout, default 600"), "concurrency": i("parallel connections, default 256")}), &[])}),
         json!({"name": "http_request", "description": "Make an HTTP(S) request from this host and return status, headers and body (text, or base64 for binary). For talking to a device's web API/UI on the far LAN (router, camera, TV). insecure=true skips TLS verification for self-signed certs. Body is capped (default 256 KB).",
          "inputSchema": obj(json!({"url": s("http:// or https:// URL"), "method": s("GET (default), POST, PUT, ..."), "headers": json!({"type": "object", "description": "request headers (optional)", "additionalProperties": {"type": "string"}}), "body": s("request body (optional)"), "insecure": b("skip TLS certificate verification (self-signed devices)"), "timeout_s": i("default 30, max 120"), "max_bytes": i("max body bytes, default 262144")}), &["url"])}),
+        json!({"name": "tcp_probe", "description": "Run repeated TCP connect timing probes against a host:port to distinguish LAN Wi-Fi jitter/loss from upstream broadband lag. Returns min/avg/p95/max/jitter ms and loss_pct.",
+         "inputSchema": obj(json!({"host": s("Hostname or IP"), "port": i("TCP port (1-65535)"), "count": i("Probes to send (1-20, default 5)"), "interval_ms": i("Pause between probes in ms (0-2000, default 200)"), "timeout_ms": i("Per-probe timeout in ms (100-5000, default 2000)")}), &["host", "port"])}),
+        json!({"name": "dns_lookup", "description": "Time system DNS resolution for a hostname and list resolved IPv4 and IPv6 addresses.",
+         "inputSchema": obj(json!({"host": s("Hostname to resolve"), "port": i("Port passed to resolver (default 80)")}), &["host"])}),
         ]);
     }
     #[cfg(feature = "admin-lite")]
@@ -299,6 +305,30 @@ pub fn definitions() -> Value {
         a.extend([
         json!({"name": "cloudflare_setup", "description": "Set up (or tear down) a Cloudflare named tunnel for this host from the user's own Cloudflare API token, and switch this server to tunnel mode. Steps: verify the token, pick the account and the zone for the hostname, create a tunnel, add a DNS CNAME and the ingress route to http://127.0.0.1:<port>, write tunnel_token and public_url into the config, and start cloudflared. The API token is used only for this call and is not stored unless save_token=true. action: plan (check token, list zones/accounts), create (do it), remove (delete the tunnel and DNS record).",
          "inputSchema": obj(json!({"action": s("plan | create | remove"), "api_token": s("Cloudflare API token (Zone:DNS edit + Account:Cloudflare Tunnel edit). Not stored unless save_token=true"), "hostname": s("public hostname, e.g. pc.example.com (must be a zone in this account)"), "account_id": s("Cloudflare account id (optional if the token has one account)"), "tunnel_name": s("tunnel name (default: the hostname's first label)"), "save_token": b("also save the API token in the config for later changes (default false)")}), &["action"])}),
+        ]);
+    }
+    #[cfg(feature = "adb")]
+    if let Value::Array(a) = &mut v {
+        a.extend([
+        json!({"name": "adb_pair", "description": "Pair this jump box with an Android 11+ device over Wireless Debugging using the 6-digit pairing code shown on the target phone's \"Pair device with pairing code\" dialog. Saves and trusts our RSA host key so later adb_* calls can connect over TLS to the Wireless Debugging connect port.",
+         "inputSchema": obj(json!({"host": s("Target IP or hostname"), "port": i("Pairing port shown on target dialog"), "code": s("6-digit wireless pairing code"), "timeout_s": i("default 20, max 60")}), &["host", "port", "code"])}),
+        json!({"name": "adb_shell", "description": "Run a shell command over ADB against a LAN TV or phone (supports both Android 11+ Wireless Debugging TLS and legacy TCP/5555). Uses shell_v2 when supported (with exit_code, stdout, stderr) and falls back to raw shell v1 for older TVs. Risky commands require confirm_code.",
+         "inputSchema": obj(json!({"host": s("Target IP or hostname"), "port": i("ADB port (default 5555, or Android 11+ Wireless Debugging port)"), "command": s("Shell command to run on target"), "timeout_s": i("default 30, max 300"), "max_bytes": i("max output bytes, default 262144"), "confirm_code": confirm.clone()}), &["host", "command"])}),
+        json!({"name": "adb_screencap", "description": "Capture a PNG screenshot from an ADB-enabled TV or phone over TCP/TLS (`exec:screencap -p`) and return it as an image.",
+         "inputSchema": obj(json!({"host": s("Target IP or hostname"), "port": i("ADB port (default 5555)"), "timeout_s": i("default 20, max 60"), "max_bytes": i("max PNG bytes, default 4194304")}), &["host"])}),
+        json!({"name": "adb_push", "description": "Push a local file to an ADB target via ADB sync, optionally installing an APK (`pm install -r -t`). local_path is checked by local policy.",
+         "inputSchema": obj(json!({"host": s("Target IP or hostname"), "port": i("ADB port (default 5555)"), "local_path": s("Local file path on this host"), "remote_path": s("Destination path on target, e.g. /data/local/tmp/app.apk"), "install": b("Also run pm install -r -t after upload (default false)"), "timeout_s": i("default 60, max 300"), "confirm_code": confirm.clone()}), &["host", "local_path", "remote_path"])}),
+        ]);
+    }
+    #[cfg(feature = "ssh-jump")]
+    if let Value::Array(a) = &mut v {
+        a.extend([
+        json!({"name": "ssh_exec", "description": "Run a shell command over SSH against a LAN router (OpenWrt Dropbear) or PC (OpenSSH). Supports password or private key auth with TOFU host fingerprint verification (`ssh_known_hosts`). Risky commands require confirm_code.",
+         "inputSchema": obj(json!({"host": s("Target IP or hostname"), "port": i("SSH port (default 22)"), "username": s("SSH user (default root)"), "command": s("Remote command to run"), "password": s("SSH password (optional if key provided)"), "key_path": s("Local private key path (optional)"), "private_key": s("Inline OpenSSH/PEM private key text (optional)"), "passphrase": s("Key passphrase (optional)"), "stdin": s("Text written to remote command stdin"), "expected_fingerprint": s("Expected SHA256:... host key fingerprint (optional)"), "accept_changed_key": b("Accept a changed host key if device was reflashed (default false)"), "timeout_s": i("default 30, max 300"), "max_bytes": i("max stdout/stderr bytes, default 262144"), "confirm_code": confirm.clone()}), &["host", "command"])}),
+        json!({"name": "ssh_upload", "description": "Upload a local file cleanly over SSH stdin (`cat > part && chmod && mv`), needing no SFTP server (compatible with OpenWrt Dropbear and Linux/macOS).",
+         "inputSchema": obj(json!({"host": s("Target IP or hostname"), "port": i("SSH port (default 22)"), "username": s("SSH user (default root)"), "local_path": s("Local file path"), "remote_path": s("Absolute destination path on remote host"), "mode": s("Octal permissions (default 0644)"), "password": s("SSH password (optional)"), "key_path": s("Local private key path (optional)"), "private_key": s("Inline OpenSSH/PEM private key text (optional)"), "passphrase": s("Key passphrase (optional)"), "expected_fingerprint": s("Expected SHA256:... fingerprint (optional)"), "accept_changed_key": b("Accept changed host key (default false)"), "timeout_s": i("default 60, max 300")}), &["host", "local_path", "remote_path"])}),
+        json!({"name": "ssh_guarded_openwrt", "description": "Make a risky OpenWrt config change over SSH (network/firewall/wireless/dhcp) with a router-local dead-man rollback timer: snapshots config files under /tmp on the router and restores/reloads them automatically after timeout seconds unless action=keep is called. Covers connectivity-cut risks automatically.",
+         "inputSchema": obj(json!({"host": s("Router IP or hostname"), "port": i("SSH port (default 22)"), "username": s("SSH user (default root)"), "action": s("apply (default) | keep | rollback | status"), "guard_id": s("Guard ID returned by apply (for keep/rollback)"), "command": s("Config change command on router (for apply)"), "files": {"type": "array", "items": {"type": "string"}, "description": "Files to snapshot (default /etc/config/{network,firewall,wireless,dhcp})"}, "reload": s("Reload command after rollback"), "timeout_s": i("Rollback timer seconds (15-900, default 120)"), "max_bytes": i("max output bytes"), "password": s("SSH password (optional)"), "key_path": s("Local private key path (optional)"), "private_key": s("Inline private key text (optional)"), "passphrase": s("Key passphrase (optional)"), "expected_fingerprint": s("Expected SHA256:... fingerprint (optional)"), "accept_changed_key": b("Accept changed host key (default false)"), "confirm_code": confirm.clone()}), &["host"])}),
         ]);
     }
     v
@@ -674,10 +704,7 @@ impl App {
         // read_binary: binary bytes bypass the text redactor (text files are refused there)
         let raw = match &mut res { Ok(Value::Object(m)) if name == "read_binary" => m.remove("data"), _ => None };
         let ms = start.elapsed().as_millis() as u64;
-        let mut logged_args = args.clone();
-        if let Some(Value::String(d)) = logged_args.get("data").filter(|_| name == "write_binary") {
-            logged_args["data"] = json!(format!("<{} base64 chars>", d.len()));
-        }
+        let mut logged_args = scrub_logged_args(name, args);
         self.redactor.value(&mut logged_args, &mut Counts::default());
         let mut counts = Counts::default();
         match res {
@@ -1509,10 +1536,153 @@ impl App {
                 tokio::task::spawn_blocking(move || crate::lan::http_request(&method, &url, &headers, body.as_deref(), timeout, insecure, max))
                     .await.map_err(|e| e.to_string())?
             }
+            #[cfg(feature = "net-tools")]
+            "tcp_probe" => {
+                let host = req_str(a, "host")?;
+                let port = arg_i64(a, "port", 0);
+                if !(1..=65535).contains(&port) {
+                    return Err("port must be 1..=65535".into());
+                }
+                let count = arg_i64(a, "count", 5).clamp(1, 20) as usize;
+                let interval = arg_i64(a, "interval_ms", 200).clamp(0, 2000) as u64;
+                let timeout = arg_i64(a, "timeout_ms", 2000).clamp(100, 5000) as u64;
+                crate::lan::tcp_probe(host, port as u16, count, interval, timeout).await
+            }
+            #[cfg(feature = "net-tools")]
+            "dns_lookup" => {
+                let host = req_str(a, "host")?;
+                let port = arg_i64(a, "port", 80);
+                if !(1..=65535).contains(&port) {
+                    return Err("port must be 1..=65535".into());
+                }
+                crate::lan::dns_lookup(host, port as u16).await
+            }
             #[cfg(feature = "admin-lite")]
             "connection_info" => Ok(crate::admin::connection_info(s, false)),
             #[cfg(feature = "admin")]
             "cloudflare_setup" => crate::cf::tool(s, a).await,
+            #[cfg(feature = "adb")]
+            "adb_pair" => {
+                let host = req_str(a, "host")?;
+                let port = arg_i64(a, "port", 0);
+                if !(1..=65535).contains(&port) {
+                    return Err("port must be 1..=65535".into());
+                }
+                let code = req_str(a, "code")?;
+                let timeout = arg_i64(a, "timeout_s", 20).clamp(5, 60) as u64;
+                crate::adb::adb_pair(&self.adb, &s.state_dir, host, port as u16, code, timeout).await
+            }
+            #[cfg(feature = "adb")]
+            "adb_shell" => {
+                let host = req_str(a, "host")?;
+                let port = arg_i64(a, "port", 5555);
+                if !(1..=65535).contains(&port) {
+                    return Err("port must be 1..=65535".into());
+                }
+                let command = req_str(a, "command")?;
+                let reasons = self.policy.text_danger_reasons(command);
+                if let Some(c) = self.confirm_gate("adb_shell", a, reasons) {
+                    return Ok(c);
+                }
+                let timeout = arg_i64(a, "timeout_s", 30).clamp(1, 300) as u64;
+                let max = arg_i64(a, "max_bytes", 262_144).clamp(1024, 1_048_576) as usize;
+                crate::adb::adb_shell(&self.adb, &s.state_dir, host, port as u16, command, timeout, max).await
+            }
+            #[cfg(feature = "adb")]
+            "adb_screencap" => {
+                let host = req_str(a, "host")?;
+                let port = arg_i64(a, "port", 5555);
+                if !(1..=65535).contains(&port) {
+                    return Err("port must be 1..=65535".into());
+                }
+                let timeout = arg_i64(a, "timeout_s", 20).clamp(3, 60) as u64;
+                let max = arg_i64(a, "max_bytes", 4_194_304).clamp(65_536, 8_388_608) as usize;
+                crate::adb::adb_screencap(&self.adb, &s.state_dir, host, port as u16, timeout, max).await
+            }
+            #[cfg(feature = "adb")]
+            "adb_push" => {
+                let host = req_str(a, "host")?;
+                let port = arg_i64(a, "port", 5555);
+                if !(1..=65535).contains(&port) {
+                    return Err("port must be 1..=65535".into());
+                }
+                let local_path = self.policy.check_path(req_str(a, "local_path")?, false)?;
+                let remote_path = req_str(a, "remote_path")?;
+                let install = arg_bool(a, "install", false);
+                if install {
+                    if let Some(c) = self.confirm_gate("adb_push", a, vec![format!("install APK on ADB target {host}:{port}: {remote_path}")]) {
+                        return Ok(c);
+                    }
+                }
+                let timeout = arg_i64(a, "timeout_s", 60).clamp(5, 300) as u64;
+                crate::adb::adb_push(&self.adb, &s.state_dir, host, port as u16, &local_path, remote_path, install, timeout).await
+            }
+            #[cfg(feature = "ssh-jump")]
+            "ssh_exec" => {
+                let auth = self.parse_ssh_auth(a)?;
+                let command = req_str(a, "command")?;
+                let stdin = arg_str(a, "stdin");
+                if stdin.is_some_and(|t| t.len() > MAX_STDIN) {
+                    return Err("stdin larger than 4 MB".into());
+                }
+                let mut reasons = self.policy.text_danger_reasons(command);
+                if let Some(inp) = stdin {
+                    if feeds_interpreter(command) {
+                        reasons.extend(self.policy.text_danger_reasons(inp).into_iter().map(|w| format!("{w} (in stdin)")));
+                    }
+                }
+                if let Some(c) = self.confirm_gate("ssh_exec", a, reasons) {
+                    return Ok(c);
+                }
+                let timeout = arg_i64(a, "timeout_s", 30).clamp(1, 300) as u64;
+                let max = arg_i64(a, "max_bytes", 262_144).clamp(1024, 1_048_576) as usize;
+                crate::ssh::ssh_exec(&s.state_dir, auth, command, stdin, timeout, max).await
+            }
+            #[cfg(feature = "ssh-jump")]
+            "ssh_upload" => {
+                let auth = self.parse_ssh_auth(a)?;
+                let local_path = self.policy.check_path(req_str(a, "local_path")?, false)?;
+                let remote_path = req_str(a, "remote_path")?;
+                let mode = arg_str(a, "mode").unwrap_or("0644");
+                let timeout = arg_i64(a, "timeout_s", 60).clamp(5, 300) as u64;
+                crate::ssh::ssh_upload(&s.state_dir, auth, &local_path, remote_path, mode, timeout).await
+            }
+            #[cfg(feature = "ssh-jump")]
+            "ssh_guarded_openwrt" => {
+                let auth = self.parse_ssh_auth(a)?;
+                let action = arg_str(a, "action").unwrap_or("apply");
+                let cmd = arg_str(a, "command");
+                let reload = arg_str(a, "reload");
+                let files: Vec<String> = match a.get("files").and_then(Value::as_array) {
+                    Some(l) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                    None => vec![],
+                };
+                if action.trim() == "apply" {
+                    let c = cmd.ok_or("command is required for action=apply")?;
+                    let mut reasons: Vec<String> = self.policy.text_danger_reasons(c).into_iter()
+                        .filter(|r| !guard::COVERED_REASONS.contains(&r.as_str())).collect();
+                    if let Some(rl) = reload {
+                        reasons.extend(self.policy.text_danger_reasons(rl).into_iter()
+                            .filter(|r| !guard::COVERED_REASONS.contains(&r.as_str())).map(|r| format!("{r} (in reload)")));
+                    }
+                    if let Some(conf) = self.confirm_gate("ssh_guarded_openwrt", a, reasons) {
+                        return Ok(conf);
+                    }
+                }
+                let timeout = arg_i64(a, "timeout_s", 120).clamp(15, 900) as u64;
+                let max = arg_i64(a, "max_bytes", 262_144).clamp(1024, 1_048_576) as usize;
+                crate::ssh::ssh_guarded_openwrt(
+                    &s.state_dir,
+                    auth,
+                    action,
+                    arg_str(a, "guard_id"),
+                    cmd,
+                    files,
+                    reload,
+                    timeout,
+                    max,
+                ).await
+            }
             "audit_tail" => {
                 let n = arg_i64(a, "n", 20).clamp(1, 200) as usize;
                 Ok(json!({"status": "ok", "entries": self.audit.tail(n)}))
@@ -1578,6 +1748,31 @@ impl App {
             }
             other => Err(format!("unknown tool: {other}")),
         }
+    }
+
+    #[cfg(feature = "ssh-jump")]
+    fn parse_ssh_auth(&self, a: &Value) -> Result<crate::ssh::SshAuth, String> {
+        let host = req_str(a, "host")?.to_string();
+        let port = arg_i64(a, "port", 22);
+        if !(1..=65535).contains(&port) {
+            return Err("port must be 1..=65535".into());
+        }
+        let key_path = match arg_str(a, "key_path").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(self.policy.check_path(p, false)?),
+            None => None,
+        };
+        Ok(crate::ssh::SshAuth {
+            host,
+            port: port as u16,
+            username: arg_str(a, "username").unwrap_or("root").to_string(),
+            password: arg_str(a, "password").map(str::to_string),
+            key_path,
+            private_key: arg_str(a, "private_key").map(str::to_string),
+            passphrase: arg_str(a, "passphrase").map(str::to_string),
+            expected_fingerprint: arg_str(a, "expected_fingerprint").map(str::to_string),
+            accept_changed_key: arg_bool(a, "accept_changed_key", false),
+            connect_timeout_s: arg_i64(a, "timeout_s", 20).clamp(3, 60) as u64,
+        })
     }
 }
 
@@ -1797,4 +1992,28 @@ mod tests {
         assert!(out.ends_with("echo 中✓\r\n".as_bytes()));
         assert!(!String::from_utf8(out).unwrap().contains("\r\r"));
     }
+
+    #[test]
+    fn audit_args_scrub_secrets() {
+        let a = serde_json::json!({"host": "192.168.2.1", "password": "secret", "code": "123456", "confirm_code": "abcdef"});
+        let s = super::scrub_logged_args("ssh_exec", &a);
+        assert_eq!(s["password"], "<redacted>");
+        assert_eq!(s["code"], "<redacted>");
+        assert_eq!(s["confirm_code"], "abcdef");
+    }
+}
+
+fn scrub_logged_args(name: &str, args: &Value) -> Value {
+    let mut logged = args.clone();
+    if let Some(Value::String(d)) = logged.get("data").filter(|_| name == "write_binary") {
+        logged["data"] = json!(format!("<{} base64 chars>", d.len()));
+    }
+    if let Value::Object(m) = &mut logged {
+        for k in ["password", "private_key", "passphrase", "code"] {
+            if m.get(k).and_then(Value::as_str).is_some_and(|v| !v.is_empty()) {
+                m.insert(k.into(), json!("<redacted>"));
+            }
+        }
+    }
+    logged
 }

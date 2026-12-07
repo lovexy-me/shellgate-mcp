@@ -93,7 +93,14 @@ probe() {  # $1 = host; prints how many of 2 connects to :8790 succeeded
 }
 HAVE_NC=; adb shell 'toybox nc --help' >/dev/null 2>&1 && HAVE_NC=1
 http_lan() {  # $1 = request head; prints the status line seen from the Wi-Fi address
-  mcp run_command "{\"command\":\"printf '$1\\\\r\\\\nHost: x\\\\r\\\\n\\\\r\\\\n' | toybox nc -w 3 $LANIP 8790 | head -1\"}"
+  # keep nc's stdin open for a moment so it does not close before the reply arrives; retry a flaky empty read
+  local r
+  for t in 1 2 3; do
+    r=$(mcp run_command "{\"command\":\"(printf '$1\\\\r\\\\nHost: x\\\\r\\\\n\\\\r\\\\n'; sleep 2) | toybox nc -w 3 $LANIP 8790 | head -1\"}")
+    grep -q 'HTTP/1' <<<"$r" && break
+    sleep 1
+  done
+  echo "$r"
 }
 lan_http_checks() {  # /mcp needs the token from the LAN; /admin opens for LAN, 404s tunneled requests
   if [ -z "$HAVE_NC" ]; then echo "::warning::toybox nc missing; skipped the HTTP checks over the Wi-Fi address"; return; fi

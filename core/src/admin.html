@@ -132,6 +132,7 @@
     <div class="mode" data-m="local"><div class="r"></div><div><b>仅本机</b><span>最安全，只有这台设备自己能连</span></div></div>
     <div class="mode" data-m="lan"><div class="r"></div><div><b>局域网</b><span>同一 Wi-Fi 下的电脑直接连</span></div></div>
     <div class="mode" data-m="tunnel"><div class="r"></div><div><b>外网（Cloudflare 隧道）</b><span>在任何地方都能连，需要自己的域名</span></div></div>
+    <div class="mode" data-m="lan+tunnel"><div class="r"></div><div><b>局域网 + 外网</b><span>同一 Wi-Fi 直接连，出门走隧道（手机常驻推荐）</span></div></div>
   </div>
 
   <div id="tun-fields" hidden>
@@ -230,8 +231,8 @@ function why(e){
 function status(d){
   const t = d.tunnel || {}, n = d.net;
   let cls='', title='', desc='';
-  if (n==='tunnel') {
-    if (t.running && t.connections>0) { title='在线 · 外网可连'; desc=d.public_url||''; }
+  if (n==='tunnel' || n==='lan+tunnel') {
+    if (t.running && t.connections>0) { title = n==='tunnel' ? '在线 · 外网可连' : '在线 · 局域网 + 外网'; desc=d.public_url||''; }
     else if (t.running) { cls='warn'; title='正在连接隧道…'; desc=why(t.last_error) || '通常十几秒内连上'; }
     else { cls='bad'; title='隧道没连上'; desc=why(t.last_error) || '隧道程序没在运行'; }
   } else if (n==='lan') { title='在线 · 局域网'; desc=d.lan_url || d.lan_ip || ''; }
@@ -239,8 +240,9 @@ function status(d){
   $('dot').className='dot '+cls; $('st-title').textContent=title; $('st-desc').textContent=desc;
   const chips=['运行 '+fmtDur(d.uptime_s)];
   if (d.lan_ip) chips.push('局域网 '+d.lan_ip);
-  if (n==='tunnel' && t.connections>0) chips.push(t.connections+' 条隧道连接');
-  if (t.restarts>0 && n==='tunnel') chips.push('隧道重启 '+t.restarts+' 次');
+  if (d.lan_url && n==='lan+tunnel') chips.push('局域网直连 '+d.lan_url);
+  if (n!=='lan' && n!=='local' && t.connections>0) chips.push(t.connections+' 条隧道连接');
+  if (t.restarts>0 && n!=='lan' && n!=='local') chips.push('隧道重启 '+t.restarts+' 次');
   $('chips').innerHTML = chips.map(c=>'<span class="chip">'+esc(c)+'</span>').join('');
 }
 
@@ -282,7 +284,7 @@ async function load() {
   const ev = $('events'), atEnd = ev.scrollTop + ev.clientHeight >= ev.scrollHeight - 20;
   ev.textContent = log; if (atEnd) ev.scrollTop = ev.scrollHeight;
 }
-function modeName(m){ return {local:'仅本机', lan:'局域网', tunnel:'外网隧道'}[m] || m; }
+function modeName(m){ return {local:'仅本机', lan:'局域网', tunnel:'外网隧道', 'lan+tunnel':'局域网 + 外网'}[m] || m; }
 function showTok(){
   $('st-tok').textContent = !TOK ? '—' : (TOK_SHOWN ? TOK : '•••••••• '+TOK.slice(-4));
   $('tok-btn').textContent = TOK_SHOWN ? '隐藏' : '显示';
@@ -291,7 +293,7 @@ function showTok(){
 function toggleTok(){ TOK_SHOWN = !TOK_SHOWN; showTok(); }
 function paint(){
   document.querySelectorAll('.mode').forEach(e => e.classList.toggle('on', e.dataset.m === SEL));
-  $('tun-fields').hidden = SEL !== 'tunnel';
+  $('tun-fields').hidden = SEL !== 'tunnel' && SEL !== 'lan+tunnel';
   $('save-bar').hidden = !NET_DIRTY;
 }
 function pick(m){ SEL = m; NET_DIRTY = (m !== CUR) || !!$('s-tt').value || !!$('s-pu').dataset.dirty || !!$('s-proto').dataset.dirty; paint(); }
@@ -347,9 +349,9 @@ async function cf(action){
   await restartNow();
 }
 async function saveNet(){
-  if (REMOTE && SEL!=='lan' && !confirm('切换到「'+modeName(SEL)+'」后，局域网里的设备（包括这台）就打不开这个页面了，只能在那台机器上改回来。继续？')) return;
+  if (REMOTE && SEL!=='lan' && SEL!=='lan+tunnel' && !confirm('切换到「'+modeName(SEL)+'」后，局域网里的设备（包括这台）就打不开这个页面了，只能在那台机器上改回来。继续？')) return;
   const b = {net:SEL};
-  if (SEL==='tunnel') { const t=$('s-tt').value.trim(), u=$('s-pu').value.trim();
+  if (SEL==='tunnel' || SEL==='lan+tunnel') { const t=$('s-tt').value.trim(), u=$('s-pu').value.trim();
     if(t && !/^eyJ/.test(t)){ flash('s-out','隧道令牌应以 eyJ 开头，请检查','err'); return; }
     if(u && !/^https:\/\//.test(u)){ flash('s-out','公网地址要以 https:// 开头','err'); return; }
     if(t) b.tunnel_token=t; if(u) b.public_url=u;

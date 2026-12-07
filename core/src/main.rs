@@ -386,7 +386,7 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         Err(e) => { eprintln!("bad listen address: {e}"); platform::pause_if_double_clicked(); std::process::exit(2) }
     };
     let net = settings.net;
-    if !addr.ip().is_loopback() && net != config::NetMode::Lan {
+    if !addr.ip().is_loopback() && !net.listens_lan() {
         eprintln!("WARNING: listening on {addr}; prefer 127.0.0.1 behind a tunnel, or set net=lan on purpose.");
     }
     let expected = format!("Bearer {}", settings.token).into_bytes();
@@ -419,10 +419,10 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(ctx);
     // LAN devices can open the admin page at http://<ip>:<port>/admin (access token login), in lan
-    // mode only. Tunnel mode listens on loopback, and a request that still arrives through the
-    // Cloudflare tunnel (cf-ray / cf-connecting-ip) gets a 404 (see reject_tunneled).
+    // and lan+tunnel modes only. Tunnel mode listens on loopback, and a request that arrives through
+    // the Cloudflare tunnel (cf-ray / cf-connecting-ip) gets a 404 (see reject_tunneled).
     #[cfg(any(feature = "admin", feature = "admin-lite"))]
-    let router = if net_settings.net == config::NetMode::Lan {
+    let router = if net_settings.net.listens_lan() {
         router.nest_service("/admin", admin::lan_router(&net_settings).layer(axum::middleware::from_fn(reject_tunneled)))
     } else { router };
 
@@ -436,8 +436,8 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         eprintln!("running in Windows PE (pe_network={})", if net_settings.pe_network { "on" } else { "off" });
         tokio::spawn(net::winpe_network(net_settings.clone()));
     }
-    match net {
-        config::NetMode::Lan => {
+    if net.listens_lan() {
+        {
             let port = net_settings.port;
             match net::primary_ipv4() {
                 Some(ip) => {
@@ -452,14 +452,13 @@ async fn serve(settings: config::Settings, open_admin: bool) {
                 eprintln!("lan mode: also http://{}.local:{port}/mcp via mDNS", net_settings.mdns_name);
             }
         }
-        config::NetMode::Tunnel => {
-            if net_settings.tunnel_token.is_empty() {
-                eprintln!("tunnel mode: no tunnel_token set; run cloudflared yourself, pointing at http://127.0.0.1:{}", net_settings.port);
-            } else {
-                tokio::spawn(net::supervise_cloudflared(net_settings.clone()));
-            }
+    }
+    if net.uses_tunnel() {
+        if net_settings.tunnel_token.is_empty() {
+            eprintln!("tunnel mode: no tunnel_token set; run cloudflared yourself, pointing at http://127.0.0.1:{}", net_settings.port);
+        } else {
+            tokio::spawn(net::supervise_cloudflared(net_settings.clone()));
         }
-        config::NetMode::Local => {}
     }
     #[cfg(feature = "admin-lite")]
     if net_settings.admin_port != 0 {

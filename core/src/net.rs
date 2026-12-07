@@ -318,7 +318,7 @@ pub fn pe_net_plan(is_pe: bool, net: NetMode, enabled: bool, has_ip: bool) -> (b
     if !is_pe || !enabled || net == NetMode::Local {
         return (false, false);
     }
-    (!has_ip, net == NetMode::Lan)
+    (!has_ip, net.listens_lan())
 }
 
 /// One line to stderr and to `<state_dir>/pe-network.log`.
@@ -648,6 +648,7 @@ mod tests {
         // tunnel: outbound only, firewall untouched
         assert_eq!(pe_net_plan(true, NetMode::Tunnel, true, false), (true, false));
         assert_eq!(pe_net_plan(true, NetMode::Tunnel, true, true), (false, false));
+        assert_eq!(pe_net_plan(true, NetMode::LanTunnel, true, true), (false, true));
     }
 
     #[test]

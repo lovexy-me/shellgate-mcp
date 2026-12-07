@@ -132,6 +132,34 @@ done
 adb shell run-as $P cat files/logs/shellgate.log | grep -i 'tunnel mode' | tail -8
 test -n "$ok"; echo "watchdog switched the tunnel to http2"
 curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | grep -o '"protocol":"[a-z0-9]*"'
+
+# lan+tunnel: same fake tunnel token, but the Wi-Fi address answers too (token still required),
+# and /admin on the main port still 404s anything carrying Cloudflare tunnel headers
+curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
+  -d "{\"net\":\"lan+tunnel\",\"tunnel_token\":\"$FAKE\"}"; echo
+curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo
+sleep 6
+ST=$(curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status)
+echo "$ST" | grep -o '"net":"[^"]*"\|"lan_url":"[^"]*"'
+echo "$ST" | grep -q '"net":"lan+tunnel"'
+echo "$ST" | grep -q '"lan_url":"http://'"$LANIP"':8790/mcp"'
+adb shell run-as $P cat files/logs/shellgate.log | grep -E 'lan mode|tunnel' | tail -6
+mcp tcp_probe "{\"host\":\"$LANIP\",\"port\":8790,\"count\":2,\"interval_ms\":0,\"timeout_ms\":1000}" | grep -q '"ok\\*":2'
+echo "lan+tunnel answers on $LANIP:8790"
+http_lan() {  # $1 = request head; prints the status line seen from the Wi-Fi address
+  mcp run_command "{\"command\":\"printf '$1\\\\r\\\\nHost: x\\\\r\\\\n\\\\r\\\\n' | toybox nc -w 3 $LANIP 8790 | head -1\"}"
+}
+if adb shell 'toybox nc --help' >/dev/null 2>&1; then
+  R=$(http_lan 'POST /mcp HTTP/1.0'); echo "$R" | head -c 300; echo
+  grep -q ' 401' <<<"$R"
+  R=$(http_lan 'GET /admin/ HTTP/1.0\\r\\ncf-ray: 1-SJC'); echo "$R" | head -c 300; echo
+  grep -q ' 404' <<<"$R"
+  R=$(http_lan 'GET /admin/ HTTP/1.0'); echo "$R" | head -c 300; echo
+  grep -q ' 200\| 30[1278]' <<<"$R"
+  echo "lan+tunnel: /mcp needs the token, /admin 404s tunneled requests"
+else
+  echo "::warning::toybox nc missing; skipped the HTTP checks over the Wi-Fi address"
+fi
 curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
   -d '{"net":"local","tunnel_token":"","tunnel_protocol":"auto"}'; echo
 

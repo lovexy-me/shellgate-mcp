@@ -86,7 +86,7 @@ pub fn connection_info(s: &Settings, with_token: bool) -> Value {
         "listen": format!("{}:{}", s.host, s.port),
         "local_url": format!("http://127.0.0.1:{}/mcp", s.port),
         "lan_ip": lan_ip,
-        "lan_url": if s.net == crate::config::NetMode::Lan { lan_url } else { None },
+        "lan_url": if s.net.listens_lan() { lan_url } else { None },
         "public_url": mcp_public,
         "tunnel": {
             "configured": !s.tunnel_token.is_empty(),
@@ -169,10 +169,10 @@ async fn settings_post(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, body: Byt
     let path = PathBuf::from(&ctx.s.env_file);
     let mut changes: Vec<(&str, Option<String>)> = vec![];
     if let Some(n) = a.get("net").and_then(Value::as_str) {
-        if !["local", "lan", "tunnel"].contains(&n) {
-            return j(StatusCode::OK, json!({"status": "error", "error": "net must be local, lan or tunnel"}));
-        }
-        changes.push(("net", Some(n.to_string())));
+        let Some(m) = crate::config::parse_net(n, "x").filter(|_| !n.is_empty()) else {
+            return j(StatusCode::OK, json!({"status": "error", "error": "net must be local, lan, tunnel or lan+tunnel"}));
+        };
+        changes.push(("net", Some(m.as_str().to_string())));
     }
     if let Some(p) = a.get("tunnel_protocol").and_then(Value::as_str) {
         let p = p.trim().to_lowercase();

@@ -50,7 +50,12 @@ adb shell run-as $P test -d files/sgtest
 # credentials passed as tool arguments never reach the audit log or the answer
 mcp http_request "{\"url\":\"http://127.0.0.1:8790/health\",\"headers\":{\"Authorization\":\"Bearer $TOKEN\",\"X-Admin-Key\":\"$KEY\"},\"body\":\"pw=$TOKEN\"}" > /dev/null
 mcp ssh_exec "{\"host\":\"127.0.0.1\",\"port\":1,\"command\":\"true\",\"password\":\"ci-ssh-pass-$TOKEN\",\"timeout_s\":3}" > /dev/null || true
-mcp adb_pair '{"host":"127.0.0.1","port":1,"code":"493817","timeout_s":5}' > /dev/null || true
+PAIR=$(mcp adb_pair '{"host":"127.0.0.1","port":1,"code":"493817","timeout_s":5}' || true)
+# the host key must be created inside the app sandbox (no hard links on Android), so the call
+# gets as far as the network and fails on the closed port
+absent -e 'Permission denied' <<<"$PAIR"
+adb shell run-as $P test -s files/logs/adb/adbkey
+adb shell run-as $P test -s files/logs/adb/adbkey.pub
 AUD=$(adb shell run-as $P cat files/logs/audit.jsonl | tr -d '\r')
 echo "audit entries: $(wc -l <<<"$AUD")"
 absent -F "$TOKEN" <<<"$AUD"
@@ -67,22 +72,35 @@ echo "$out" | grep -q 'fl='
 LIB=$(adb shell pm dump $P | tr -d '\r' | sed -n 's/^ *legacyNativeLibraryDir=//p' | head -1)/x86_64
 adb shell run-as $P "$LIB/libcloudflared.so" --version
 # stdin must be closed too, or adb shell waits for the background process forever
-timeout 20 adb shell "run-as $P sh -c 'cd files && nohup $LIB/libcloudflared.so tunnel --no-autoupdate --url http://127.0.0.1:8790 < /dev/null > logs/quick.log 2>&1 &'" || true
-URL=
-for i in $(seq 1 30); do
-  URL=$(adb shell run-as $P cat files/logs/quick.log | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | head -1 || true)
-  [ -n "$URL" ] && break; sleep 2
+# trycloudflare.com rate-limits shared CI IPs (HTTP 429); retry, and only skip the public leg on a 429
+URL=; LIMITED=
+for attempt in 1 2 3; do
+  adb shell run-as $P pkill -f 'libcloudflared.so tunnel --no-autoupdate --url' || true
+  timeout 20 adb shell "run-as $P sh -c 'cd files && nohup $LIB/libcloudflared.so tunnel --no-autoupdate --url http://127.0.0.1:8790 < /dev/null > logs/quick.log 2>&1 &'" || true
+  LIMITED=
+  for i in $(seq 1 30); do
+    QLOG=$(adb shell run-as $P cat files/logs/quick.log || true)
+    URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' <<<"$QLOG" | head -1 || true)
+    [ -n "$URL" ] && break
+    grep -q 'status 429' <<<"$QLOG" && { LIMITED=1; break; }
+    sleep 2
+  done
+  [ -n "$URL" ] && break
+  sleep $((attempt * 20))
 done
 adb shell run-as $P cat files/logs/quick.log | tail -12
-test -n "$URL"
-ok=
-for i in $(seq 1 20); do curl -sf "$URL/health" && { ok=1; break; }; sleep 3; done
-test -n "$ok"; echo; echo "quick tunnel from Android works"
-# through the tunnel, MCP still needs the token
-test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -d '{}')" = 401
-
-# the admin page is never served through the tunnel
-test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/admin/")" = 404
+if [ -z "$URL" ] && [ -n "$LIMITED" ]; then
+  echo "::warning::trycloudflare.com rate-limited this runner (429); public quick-tunnel leg skipped"
+else
+  test -n "$URL"
+  ok=
+  for i in $(seq 1 20); do curl -sf "$URL/health" && { ok=1; break; }; sleep 3; done
+  test -n "$ok"; echo; echo "quick tunnel from Android works"
+  # through the tunnel, MCP still needs the token
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -d '{}')" = 401
+  # the admin page is never served through the tunnel
+  test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/admin/")" = 404
+fi
 adb shell run-as $P pkill -f 'libcloudflared.so tunnel --no-autoupdate --url' || true
 
 # WebView admin page loads over loopback http (network security config allows only 127.0.0.1)

@@ -73,6 +73,7 @@ async fn get_key_slot_in(cache: &Mutex<AdbState>, dir: PathBuf) -> Result<Arc<Ad
             }
         }
         let name = KeyName::new("shellgate@android").map_err(|e| format!("adb key name: {e}"))?;
+        seed_key_without_hardlink(&built_dir, name.clone())?;
         let key = store::load_or_generate(&built_dir, &mut OsRng, name)
             .map_err(|e| format!("loading adb host key in {}: {e}", built_dir.display()))?;
         let identity = TlsIdentity::from_key(&key, &mut OsRng)
@@ -91,6 +92,42 @@ async fn get_key_slot_in(cache: &Mutex<AdbState>, dir: PathBuf) -> Result<Arc<Ad
     let mut guard = cache.lock().await;
     guard.slot = Some(slot.clone());
     Ok(slot)
+}
+
+/// libadb publishes a new `adbkey` with `hard_link()`, which SELinux denies to Android
+/// apps (EACCES). Write the key pair ourselves (create_new, 0600) so `load_or_generate`
+/// only ever adopts an existing file.
+fn seed_key_without_hardlink(dir: &Path, name: KeyName<'_>) -> Result<(), String> {
+    use std::io::Write;
+    let private = dir.join("adbkey");
+    if private.exists() {
+        return Ok(());
+    }
+    let key = AdbKey::generate(&mut OsRng, name).map_err(|e| format!("generating adb key: {e}"))?;
+    let pem = key.to_pkcs8_pem().map_err(|e| format!("encoding adb key: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&private) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(pem.as_bytes()).and_then(|_| f.sync_all()) {
+                let _ = std::fs::remove_file(&private);
+                return Err(format!("writing {}: {e}", private.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(format!("creating {}: {e}", private.display())),
+    }
+    let public = dir.join("adbkey.pub");
+    if !public.exists() {
+        std::fs::write(&public, key.public_key_line())
+            .map_err(|e| format!("writing {}: {e}", public.display()))?;
+    }
+    Ok(())
 }
 
 fn validate_host_port(host: &str, port: u16) -> Result<String, String> {

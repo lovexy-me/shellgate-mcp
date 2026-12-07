@@ -1,6 +1,6 @@
 [package]
 name = "shellgate"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "ShellGate MCP server for OpenWrt / embedded Linux / Windows (Ventoy rescue stick): a single static binary"
 license = "MIT"

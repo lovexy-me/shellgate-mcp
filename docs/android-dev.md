@@ -1,6 +1,6 @@
 # ShellGate Android 版完整开发文档
 
-> 适用基线：`core/Cargo.toml` `0.4.1`（含本地工作区 `adb`、`ssh-jump`、`tcp_probe`/`dns_lookup`、`tunnel_protocol` 与 `/admin` 访问控制扩展）  
+> 适用基线：`core/Cargo.toml` `0.4.2`（反重力 0.4.1 扩展 + 加固），分支 `android-ext`（含 `adb`、`ssh-jump`、`tcp_probe`/`dns_lookup`、`tunnel_protocol` 与 `/admin` 访问控制扩展，及 2026-12-07 加固：审计全量脱敏、隧道仅回环监听、http2 看门狗、ADB mDNS 发现、三 ABI）  
 > 目标：面向维护者和二次开发者的架构、协议、工具集、构建签名、测试与排障参考手册。
 
 ---
@@ -119,14 +119,15 @@ files/
 
 ### 3.3 配置与默认策略
 
-- **网络与端口**：默认 `port = 8790`、`admin_port = 8791`；若无 `tunnel_token` 默认 `net = local`（仅监听 `127.0.0.1`），填有 `tunnel_token` 时自动为 `net = tunnel`（监听 `0.0.0.0`）。
+- **网络与端口**：默认 `port = 8790`、`admin_port = 8791`；若无 `tunnel_token` 默认 `net = local`（仅监听 `127.0.0.1`），填有 `tunnel_token` 时自动为 `net = tunnel`，**仍只监听 `127.0.0.1`**（cloudflared 走回环转发，同一 Wi-Fi 的其他设备连不到 `/mcp`、`/admin`）。只有 `net = lan` 才监听 `0.0.0.0`，并在主端口挂 `/admin`（令牌登录）。
 - **允许目录（`allowed_dirs`）**：Android 默认 `{home},/storage/emulated/0`。若要让 `read_file`/`write_file` 等读写 `/sdcard`，需用户在管理页点「所有文件访问」授予 `MANAGE_EXTERNAL_STORAGE`（Android 11+）或存储权限（Android ≤ 10）。
 - **受保护路径（`protected_paths`）**：自动包含配置文件所在目录（即 `files/` 及其子目录 `logs/`），优先于 `allowed_dirs` 生效，防止远端文件工具篡改 `shellgate.env`、`admin.key`、`a11y.json` 或审计日志。另外包含 `.ssh`、`.cloudflared` 等敏感目录。
-- **隧道传输协议**：支持 `tunnel_protocol=quic | http2 | auto`（或 `SHELLGATE_TUNNEL_PROTOCOL`），传递给 `cloudflared --protocol`。
+- **隧道传输协议**：支持 `tunnel_protocol=quic | http2 | auto`（或 `SHELLGATE_TUNNEL_PROTOCOL`），传递给 `cloudflared --protocol`；管理页「隧道协议」下拉可改。
+- **协议看门狗**（`core/src/net.rs`）：协议为空/`auto`/`quic` 时，若 cloudflared 启动后 90 秒内没有一条注册连接（或连接全断超过 90 秒），或连续 3 次启动都没连上，自动以 `http2`（TCP 7844）重启，并把 `tunnel_protocol=http2` 写回 `shellgate.env`；`connection_info` / 管理页显示 `protocol`（当前）与 `protocol_configured`。显式设为 `http2` 时不干预。适用场景：家里路由器（如 T7 PassWall/FakeIP）吞掉 UDP 7844。
 
 ---
 
-## 4. MCP 工具矩阵（当前 `0.4.1` 共 34 个）
+## 4. MCP 工具矩阵（当前 `0.4.2` 共 34 个；三 ABI：arm64-v8a、armeabi-v7a、x86_64）
 
 > `tools/list` 依据编译开关与平台裁剪：Android 版剔除了 `ventoy_*`（无 `ventoy` feature）、`desktop_*`（仅 PC 桌面）和 `sysops`（`sys_maintain` 等，限定非 Android 的 Unix）。
 
@@ -135,7 +136,7 @@ files/
 | **命令与作业 (7)** | `run_command`, `run_script`, `start_job`, `job_output`, `job_input`, `list_jobs`, `cancel_job` | 默认通过 `/system/bin/sh -c` 执行；`run_script` 支持 `sh`/`bash`/`python3`/`ash`；注意应用无 Root 权限，受 Android SELinux 与沙盒 UID（`u0_a*`）限制 |
 | **文件与传输 (8)** | `read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `file_hash`, `read_binary`, `write_binary` | 文本读写经 `Redactor` 脱敏；二进制传输走分块 Base64（每块 ≤ 1 MB），支持断点续传与整体 SHA-256 校验替换 |
 | **策略与回滚 (4)** | `guarded_change`, `guarded_confirm`, `system_info`, `audit_tail` | `system_info` 返回 `edition: "android"` 与 `/proc` 内存/负载/存储；`audit_tail` 查看最近审计记录 |
-| **网络诊断与隧道 (6)** | `lan_scan`, `http_request`, `tcp_probe`, `dns_lookup`, `connection_info`, `cloudflare_setup` | `lan_scan` 非特权 TCP 扫描同网段主机（SSH/HTTP/SMB/RDP/ADB 5555 等）；`tcp_probe` 测 RTT（min/avg/p95/max/jitter）与丢包；`cloudflare_setup` 一键创建/清理命名隧道 |
+| **网络诊断与隧道 (6)** | `lan_scan`, `http_request`, `tcp_probe`, `dns_lookup`, `connection_info`, `cloudflare_setup` | `lan_scan` 非特权 TCP 扫描同网段主机（SSH/HTTP/SMB/RDP/ADB 5555 等），并默认 mDNS 浏览 `_adb-tls-connect._tcp` / `_adb-tls-pairing._tcp` / `_adb._tcp`，在 `adb_services` 里直接给出 Android 11+ 无线调试的 IP:随机端口（`mdns=false` 关闭）；`tcp_probe` 测 RTT（min/avg/p95/max/jitter）与丢包；`cloudflare_setup` 一键创建/清理命名隧道 |
 | **纯 Rust ADB 跳板 (4)** | `adb_pair`, `adb_shell`, `adb_screencap`, `adb_push` | 不依赖外部 `adb` 命令。`adb_pair` 用 6 位码做 Android 11+ SPAKE2 配对；`adb_shell` 同时兼容 TLS 1.3 无线调试与传统 `:5555`（优先 `shell_v2`，老设备自动回退 `shell_v1`）；`adb_screencap` 返回原始 PNG 图片；`adb_push` 支持推送最大 64 MB 文件并可选 `pm install -r -t`（需确认码） |
 | **纯 Rust SSH 跳板 (3)** | `ssh_exec`, `ssh_upload`, `ssh_guarded_openwrt` | 不依赖外部 `ssh`/SFTP。支持密码/密钥、`ssh_known_hosts` TOFU 校验；`ssh_upload` 经标准输入原子写入（最大 32 MB，兼容 Dropbear）；`ssh_guarded_openwrt` 在路由器 `/tmp/.sg-guard-*` 部署死人开关回滚脚本，断连后自动恢复配置 |
 | **本机无障碍控制 (2)** | `android_screen`, `android_act` | 读取控件树（自动屏蔽密码框文本）与 Android 11+ 截屏；执行点击、长按、设文本、滑动、系统全局键（返回/主页/电源菜单/锁屏等） |
@@ -182,13 +183,16 @@ Android 系统没有 `/etc/resolv.conf`，Go 编写的 `cloudflared` 在默认 p
 1. **三层 HTTP 隔离**：
    - `/health`：免鉴权健康探活（仅返回版本与状态）。
    - `/mcp`：强制校验 `Authorization: Bearer <token>`（`policy::ct_eq` 常时间比较），令牌仅存于应用私有 `shellgate.env`。
-   - `/admin`（管理页）：本地 `127.0.0.1:8791` 使用 `x-admin-key` 或 Bearer Token 登录；主端口 `/admin` 挂载了 `reject_tunneled` 中间件（`core/src/main.rs`），任何携带 `cf-ray` 或 `cf-connecting-ip` 请求头的公网隧道流量直接返回 `404`。
+   - `/admin`（管理页）：本地 `127.0.0.1:8791` 使用 `x-admin-key` 或 Bearer Token 登录；主端口 `/admin` 只在 `net=lan` 挂载，并带 `reject_tunneled` 中间件（`core/src/main.rs`），任何携带 `cf-ray` 或 `cf-connecting-ip` 请求头的隧道流量返回 `404`。隧道模式主端口只听回环。
+   - Android 网络安全配置（`res/xml/network_security_config.xml`）：明文 http 只放行 `127.0.0.1`/`localhost`（WebView 管理页），其余必须 https。
 2. **高危操作二次确认（`confirm_gate`）**：
    - 覆盖本地命令、`adb_shell`、`adb_push(install=true)`、`ssh_exec`、`ssh_guarded_openwrt`、`android_act` 等；
    - 按工具名与完整参数（剥离 `confirm_code` 后）做指纹哈希生成一次性确认码，超时作废。
 3. **输出与审计脱敏**：
    - 工具返回 JSON 经 `Redactor::value()` 过滤公网 IPv4/IPv6、MAC（带进程内随机盐短哈希标签 `<mac:xxxxxx>`）、私钥、Token、配置域名与 PII；
-   - `scrub_logged_args()`（`core/src/tools.rs`）会在落盘 `audit.jsonl` 前清洗部分入参，但**当前仍有待补漏点**（见第 9 节）。
+   - `scrub_logged_args()`（`core/src/tools.rs`）落盘 `audit.jsonl` 前递归清洗入参：`password`/`passphrase`/`private_key`/`api_token`/`token`/`*_token`/`*_secret`、`Authorization`/`Cookie`/`X-Api-Key`/`X-Admin-Key` 等请求头、`adb_pair` 的配对码一律 `<redacted>`；`http_request` 的 `body` 与任何工具的 `stdin` 只记长度；之后再过一遍 `Redactor`。`confirm_code` 是一次性门控值，保留。
+   - `Redactor` 除访问令牌与隧道令牌外，还会读取 `logs/admin.key` 和 `logs/a11y.json` 中的密钥值（按 mtime 变化重新读取）并一律打码。
+   - 子进程环境：`platform::scrub_env` 去掉 `SHELLGATE_TOKEN`、`TUNNEL_TOKEN` 等配置值，`run_command`/作业看不到令牌。
 
 ---
 
@@ -243,10 +247,12 @@ gradle --no-daemon assembleRelease assembleDebug
 
 `.github/workflows/android.yml` 在 `core/**`、`editions/android/**` 或自身变更时触发：
 
-1. `native` Job：矩阵交叉编译 `arm64-v8a` 与 `x86_64` 的 `libshellgate.so` 和最新 tag 的 `libcloudflared.so`。
-2. `apk` Job：合并双 ABI `.so`，构建 Release/Debug APK（支持 `ANDROID_KEYSTORE_B64` / `ANDROID_KEYSTORE_PASS` 密钥）。
+1. `native` Job：矩阵交叉编译 `arm64-v8a`、`armeabi-v7a`（`armv7-linux-androideabi`，Go `GOARCH=arm GOARM=7`）与 `x86_64` 的 `libshellgate.so` 和最新 tag 的 `libcloudflared.so`。
+2. `apk` Job：合并三 ABI `.so`（缺任何一个即失败），构建 Release/Debug APK（支持 `ANDROID_KEYSTORE_B64` / `ANDROID_KEYSTORE_PASS` 密钥）。
 3. `emulator-test` Job：在 KVM Android API 34 (`x86_64`) 模拟器中执行 `editions/android/ci-emulator-test.sh`。
-4. `release` Job：当推送 `android-v<version>` 标签且与 `core/Cargo.toml` 版本一致时，生成 `SHA256SUMS` 并发布 GitHub Pre-release。
+4. `release` Job：当推送 `android-v<version>` 标签且与 `core/Cargo.toml` 版本一致时，生成 `SHA256SUMS` 并发布 GitHub Pre-release。分支推送只产出 Artifact（`apk`）。
+
+> 签名：CI 无 `ANDROID_KEYSTORE_B64` 时用 debug 证书签名，与本地自签 APK 证书不同，**不能覆盖安装**，需先卸载（先记下隧道令牌与访问令牌）。想无缝升级，把同一 keystore 以 Base64 存入仓库 Secret。
 
 ---
 
@@ -260,30 +266,35 @@ gradle --no-daemon assembleRelease assembleDebug
    cargo test
    ```
 
-   当前包含 `android.rs`、`adb.rs`、`ssh.rs`、`redact.rs`、`tools.rs` 等 `88` 项单测。
+   `edition-android` 下 90 项单测（含新增 `secret_files_masked_and_refreshed`、`adb_mdns_parse`、扩充的 `audit_args_scrub_secrets`）。Python 回归 `pytest -q tests`：267 通过。
 
 2. **模拟器 E2E 回归（`editions/android/ci-emulator-test.sh`）**：
    - 安装 `test-debug.apk` → 授权通知 → 启动 `MainActivity` → 轮询等待 `files/logs/admin.key`；
    - 校验 `/health`、`401` 无密钥拦截、`run_command`（确认以 `u0_a*` 运行且 `$HOME` 正确）、`connection_info`、`lan_scan`、`http_request`；
    - 用内嵌 `libcloudflared.so` 起一条临时 Quick Tunnel 验证从公网 `trycloudflare.com` 穿透到手机 `/health` 与 `/mcp`；
+   - 新增：`tcp_probe`、`dns_lookup`；`adb_pair` 能在沙盒内生成主机密钥；Quick Tunnel 遇 trycloudflare 429 限流重试 3 次后只跳过公网这一段（告警，不判失败）；`run_command` 的子进程环境里没有 `SHELLGATE_TOKEN`/`TUNNEL_TOKEN`；`rm -rf` 返回 `confirmation_required` 且目录仍在；带令牌/admin key 的请求头、正文、SSH 密码、ADB 配对码不进 `audit.jsonl`；`lan_scan` 返回 `adb_services`；隧道外访问 `/admin/` 为 404；WebView 无 `ERR_CLEARTEXT_NOT_PERMITTED`；隧道模式（假令牌）`/proc/net/tcp` 只见 `127.0.0.1:8790`，看门狗把 `tunnel_protocol=http2` 写回配置；
    - 测试 `/api/restart` 原地 `reexec` 恢复，以及切回桌面后的后台保活。
 
 ---
 
-## 9. 常见问题排障与待办演进（当前 `0.4.1` 已知边界）
+## 9. 常见问题排障与待办演进（当前 `0.4.2`）
 
 ### 9.1 线上常见故障排查
 
 | 现象 | 常见根因与处理 |
 |---|---|
-| `api.cloudflare.com:443` `pass`，但 8 个 Edge `:7844` 的 UDP/TCP 全 `fail` | 家用路由器（如 OpenWrt + 透明代理插件）开启 FakeIP 或仅劫持常用端口（未转发 `7844`/UDP），或宽带阻断 `:7844`。**解法**：在路由器插件把 `argotunnel.com`（含 `*.v2.argotunnel.com`）加进直连 + FakeIP 绕过，或把手机设为不走代理；若宽带本身拦截 UDP 7844，需让代理放行 `7844` 并在 `shellgate.env` 配置 `tunnel_protocol=http2`。 |
+| `api.cloudflare.com:443` `pass`，但 8 个 Edge `:7844` 的 UDP/TCP 全 `fail` | 家用路由器（如 OpenWrt + 透明代理插件）开启 FakeIP 或仅劫持常用端口（未转发 `7844`/UDP），或宽带阻断 `:7844`。**解法**：在路由器插件把 `argotunnel.com`（含 `*.v2.argotunnel.com`）加进直连 + FakeIP 绕过，或把手机设为不走代理；若宽带本身拦截 UDP 7844，需让代理放行 `7844` 并在管理页把「隧道协议」设为 HTTP/2（看门狗通常会在 90 秒内自动切换）。 |
 | 息屏几分钟后隧道掉线 | 系统电池优化或国产 ROM 后台查杀。在管理页开启「后台常驻（忽略电池优化）」并在系统「应用启动管理」设为手动允许后台/自启，同时将通知栏保留在前台。 |
 | `read_file`/`list_dir` 无法访问 `/sdcard` | 未授予 `MANAGE_EXTERNAL_STORAGE`；在管理页点击「所有文件访问 → 去允许」。 |
-| 覆盖安装本地编译 APK 失败 | 本地构建通常使用 debug 签名，与官方 Release 或他人的密钥不同，需先记下 `tunnel_token` 再卸载旧版安装。 |
+| 覆盖安装本地编译 APK 失败 | 本地构建与 CI 构建签名证书不同（CI 未配 keystore 时为 debug 证书），与官方 Release 或他人的密钥不同，需先记下 `tunnel_token` 再卸载旧版安装。 |
 
-### 9.2 当前版本待修复/演进项（来自审计）
+### 9.2 审计待办处理情况（2026-12-07，分支 `android-ext`）
 
-1. **审计参数脱敏补漏**：`scrub_logged_args()`（`core/src/tools.rs`）目前只抹除 `password`、`private_key`、`passphrase`、`code`，尚未抹除 `cloudflare_setup` 的 `api_token`、`http_request` 的 `headers`/`body` 以及 `stdin`；同时 `a11y.json` 的 `secret` 和 `admin.key` 尚未加入 `Redactor::secrets`。
-2. **`tunnel_protocol` 界面与自动切换**：目前仅支持在 `shellgate.env` 手动配置 `tunnel_protocol=http2`，管理页 UI 开关与 QUIC 失败自动降级看门狗尚未落地。
-3. **Android 11+ 无线调试自动发现**：目前 `lan_scan` 不扫描 `_adb-tls-connect._tcp` mDNS 服务，连 Android 11+ 随机端口仍需先人工从目标机屏幕读取端口号。
-4. **双 ABI 产物**：本地手动打包的 `shellgate-android-0.4.1.apk` 目前只含 `arm64-v8a`，32 位旧设备需补编 `armeabi-v7a` 或走 CI 构建。
+1. ~~审计参数脱敏补漏~~：已修。`api_token`、请求头、正文、`stdin`、配对码均不落盘；`admin.key`、`a11y.json` 密钥进入 `Redactor`。
+2. ~~`tunnel_protocol` 界面与自动切换~~：已修。管理页下拉 + 看门狗自动降级 http2 并持久化。
+3. ~~Android 11+ 无线调试自动发现~~：已修。`lan_scan` 的 `adb_services`。
+4. ~~双 ABI 产物~~：已修。CI 产物含 `arm64-v8a`、`armeabi-v7a`、`x86_64`。
+5. 隧道模式监听 `0.0.0.0` 的回退（会让同 Wi-Fi 设备直连 `/mcp`、`/admin`）：已改回只听 `127.0.0.1`。
+6. **`adb_pair`/`adb_shell` 在手机上首次生成主机密钥失败**（反重力版同样存在）：libadb 0.9.0 用 `hard_link()` 落盘 `adbkey`，Android 对应用禁止硬链接，报 `Permission denied (os error 13)`。已在 `core/src/adb.rs` 的 `seed_key_without_hardlink()` 先用 `create_new` + `0600` 写好密钥对，libadb 只做读取；模拟器 e2e 检查 `files/logs/adb/adbkey` 生成且无权限错误。
+
+仍未做：`connection_info` 不自动跑 7844 探测（用 `tcp_probe` 手动查，避免每次调用增加延迟）；adb/ssh 工具对真实目标的端到端测试只能在有真机的局域网做，模拟器里只测了参数脱敏和失败路径。

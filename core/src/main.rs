@@ -419,8 +419,8 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(ctx);
     // LAN devices can open the admin page at http://<ip>:<port>/admin (access token login), in lan
-    // and lan+tunnel modes only. Tunnel mode listens on loopback, and a request that arrives through
-    // the Cloudflare tunnel (cf-ray / cf-connecting-ip) gets a 404 (see reject_tunneled).
+    // and tunnel modes (tunnel includes lan). A request that arrives through the Cloudflare tunnel
+    // (cf-ray / cf-connecting-ip) gets a 404 (see reject_tunneled).
     #[cfg(any(feature = "admin", feature = "admin-lite"))]
     let router = if net_settings.net.listens_lan() {
         router.nest_service("/admin", admin::lan_router(&net_settings).layer(axum::middleware::from_fn(reject_tunneled)))
@@ -441,15 +441,15 @@ async fn serve(settings: config::Settings, open_admin: bool) {
             let port = net_settings.port;
             match net::primary_ipv4() {
                 Some(ip) => {
-                    eprintln!("lan mode: connect from the same LAN to http://{ip}:{port}/mcp (Bearer token required)");
+                    eprintln!("LAN: connect from the same LAN to http://{ip}:{port}/mcp (Bearer token required)");
                     #[cfg(feature = "admin-lite")]
-                    eprintln!("lan mode: admin page for LAN devices at http://{ip}:{port}/admin (log in with the access token)");
+                    eprintln!("LAN: admin page for LAN devices at http://{ip}:{port}/admin (log in with the access token)");
                 }
-                None => eprintln!("lan mode: no LAN address detected yet; listening on {addr}"),
+                None => eprintln!("LAN: no LAN address detected yet; listening on {addr}"),
             }
             if net_settings.mdns {
                 net::spawn_mdns(net_settings.mdns_name.clone());
-                eprintln!("lan mode: also http://{}.local:{port}/mcp via mDNS", net_settings.mdns_name);
+                eprintln!("LAN: also http://{}.local:{port}/mcp via mDNS", net_settings.mdns_name);
             }
         }
     }

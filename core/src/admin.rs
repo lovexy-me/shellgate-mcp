@@ -170,7 +170,7 @@ async fn settings_post(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, body: Byt
     let mut changes: Vec<(&str, Option<String>)> = vec![];
     if let Some(n) = a.get("net").and_then(Value::as_str) {
         let Some(m) = crate::config::parse_net(n, "x").filter(|_| !n.is_empty()) else {
-            return j(StatusCode::OK, json!({"status": "error", "error": "net must be local, lan, tunnel or lan+tunnel"}));
+            return j(StatusCode::OK, json!({"status": "error", "error": "net must be local, lan or tunnel"}));
         };
         changes.push(("net", Some(m.as_str().to_string())));
     }

@@ -646,9 +646,8 @@ mod tests {
         assert_eq!(pe_net_plan(true, NetMode::Lan, true, false), (true, true));
         assert_eq!(pe_net_plan(true, NetMode::Lan, true, true), (false, true));
         // tunnel: outbound only, firewall untouched
-        assert_eq!(pe_net_plan(true, NetMode::Tunnel, true, false), (true, false));
-        assert_eq!(pe_net_plan(true, NetMode::Tunnel, true, true), (false, false));
-        assert_eq!(pe_net_plan(true, NetMode::LanTunnel, true, true), (false, true));
+        assert_eq!(pe_net_plan(true, NetMode::Tunnel, true, false), (true, true));
+        assert_eq!(pe_net_plan(true, NetMode::Tunnel, true, true), (false, true));
     }
 
     #[test]

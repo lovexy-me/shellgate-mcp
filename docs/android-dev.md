@@ -1,6 +1,6 @@
 # ShellGate Android 版完整开发文档
 
-> 适用基线：`core/Cargo.toml` `0.4.2`（反重力 0.4.1 扩展 + 加固），分支 `android-ext`（含 `adb`、`ssh-jump`、`tcp_probe`/`dns_lookup`、`tunnel_protocol` 与 `/admin` 访问控制扩展，及 2026-12-07 加固：审计全量脱敏、隧道仅回环监听、http2 看门狗、ADB mDNS 发现、三 ABI）  
+> 适用基线：`core/Cargo.toml` `0.4.2`（反重力 0.4.1 扩展 + 加固），分支 `android-ext`（含 `adb`、`ssh-jump`、`tcp_probe`/`dns_lookup`、`tunnel_protocol` 与 `/admin` 访问控制扩展，及 2026-12-07 加固：审计全量脱敏、三档递进监听模式、http2 看门狗、ADB mDNS 发现、三 ABI）  
 > 目标：面向维护者和二次开发者的架构、协议、工具集、构建签名、测试与排障参考手册。
 
 ---
@@ -119,8 +119,17 @@ files/
 
 ### 3.3 配置与默认策略
 
-- **网络与端口**：默认 `port = 8790`、`admin_port = 8791`；若无 `tunnel_token` 默认 `net = local`（仅监听 `127.0.0.1`），填有 `tunnel_token` 时自动为 `net = tunnel`，**仍只监听 `127.0.0.1`**（cloudflared 走回环转发，同一 Wi-Fi 的其他设备连不到 `/mcp`、`/admin`）。`net = lan` 与 `net = lan+tunnel` 监听 `0.0.0.0`，并在主端口挂 `/admin`（令牌登录）。
-- **局域网 + 外网（`net = lan+tunnel`，手机常驻推荐）**：同时监听局域网与跑 cloudflared 隧道；同一 Wi-Fi 的设备直连 `http://<手机IP>:8790/mcp`（仍需 Bearer 令牌），出门走隧道公网地址；主端口 `/admin` 对带 `cf-ray`/`cf-connecting-ip` 的隧道请求仍返回 404。别名 `both`/`tunnel+lan`。管理页「网络」里可选；`cloudflare_setup` 自动建隧道时若原本是 lan/lan+tunnel，会保留为 `lan+tunnel`。注意：手机发起的出站连接（adb、SSH、lan_scan、tcp_probe）与监听模式无关，任何模式都能管局域网设备。
+- **网络与端口**：默认 `port = 8790`、`admin_port = 8791`。监听模式只有三档，逐级包含，管理页「网络」里按此顺序单选：
+
+  | 模式 | 配置值 | 监听 | 隧道 | 谁能连 `/mcp` |
+  |---|---|---|---|---|
+  | 本机 | `net=local` | `127.0.0.1` | 不开 | 只有手机自己 |
+  | 本机+局域网 | `net=lan` | `0.0.0.0` | 不开 | 手机 + 同一 Wi-Fi 设备（`http://<手机IP>:8790/mcp`） |
+  | 本机+局域网+隧道 | `net=tunnel` | `0.0.0.0` | 开（cloudflared，`tunnel_token`） | 手机 + 同一 Wi-Fi + 公网地址 |
+
+  三档都要 Bearer 令牌；主端口 `/admin` 在后两档挂载（令牌登录），带 `cf-ray`/`cf-connecting-ip` 的隧道请求一律 404。监听地址随模式强制（`config::net_host`）：本机档写了非回环 `host` 会改回 `127.0.0.1`，后两档写了回环 `host` 会改成 `0.0.0.0`（写具体某个局域网 IP 则保留）。没写 `net` 时：无 `tunnel_token` 为本机，有则为第三档。
+- **旧配置迁移**：不再有「仅隧道」档。旧值 `tunnel`/`cloudflare`/`cf`/`lan+tunnel`/`tunnel+lan`/`lan-tunnel`/`both` 都归到第三档，`localhost`/`loopback` 归到本机，旧写法 `mode=lan|tunnel|local` 同样识别；启动时把配置文件里的旧值改写成规范值（`net=local|lan|tunnel`，并把被误用的 `mode` 改回 `full`），日志打印 `config: net=… migrated to net=…`。`cloudflare_setup` 自动建隧道后写 `net=tunnel`。
+- 手机主动发起的连接（adb、SSH、`lan_scan`、`tcp_probe`）与监听模式无关，三档都能管局域网设备。
 - **允许目录（`allowed_dirs`）**：Android 默认 `{home},/storage/emulated/0`。若要让 `read_file`/`write_file` 等读写 `/sdcard`，需用户在管理页点「所有文件访问」授予 `MANAGE_EXTERNAL_STORAGE`（Android 11+）或存储权限（Android ≤ 10）。
 - **受保护路径（`protected_paths`）**：自动包含配置文件所在目录（即 `files/` 及其子目录 `logs/`），优先于 `allowed_dirs` 生效，防止远端文件工具篡改 `shellgate.env`、`admin.key`、`a11y.json` 或审计日志。另外包含 `.ssh`、`.cloudflared` 等敏感目录。
 - **隧道传输协议**：支持 `tunnel_protocol=quic | http2 | auto`（或 `SHELLGATE_TUNNEL_PROTOCOL`），传递给 `cloudflared --protocol`；管理页「隧道协议」下拉可改。
@@ -184,7 +193,7 @@ Android 系统没有 `/etc/resolv.conf`，Go 编写的 `cloudflared` 在默认 p
 1. **三层 HTTP 隔离**：
    - `/health`：免鉴权健康探活（仅返回版本与状态）。
    - `/mcp`：强制校验 `Authorization: Bearer <token>`（`policy::ct_eq` 常时间比较），令牌仅存于应用私有 `shellgate.env`。
-   - `/admin`（管理页）：本地 `127.0.0.1:8791` 使用 `x-admin-key` 或 Bearer Token 登录；主端口 `/admin` 只在 `net=lan` 挂载，并带 `reject_tunneled` 中间件（`core/src/main.rs`），任何携带 `cf-ray` 或 `cf-connecting-ip` 请求头的隧道流量返回 `404`。隧道模式主端口只听回环。
+   - `/admin`（管理页）：本地 `127.0.0.1:8791` 使用 `x-admin-key` 或 Bearer Token 登录；主端口 `/admin` 在 `net=lan` 与 `net=tunnel` 挂载，并带 `reject_tunneled` 中间件（`core/src/main.rs`），任何携带 `cf-ray` 或 `cf-connecting-ip` 请求头的隧道流量返回 `404`。只有本机档主端口只听回环。
    - Android 网络安全配置（`res/xml/network_security_config.xml`）：明文 http 只放行 `127.0.0.1`/`localhost`（WebView 管理页），其余必须 https。
 2. **高危操作二次确认（`confirm_gate`）**：
    - 覆盖本地命令、`adb_shell`、`adb_push(install=true)`、`ssh_exec`、`ssh_guarded_openwrt`、`android_act` 等；
@@ -273,7 +282,7 @@ gradle --no-daemon assembleRelease assembleDebug
    - 安装 `test-debug.apk` → 授权通知 → 启动 `MainActivity` → 轮询等待 `files/logs/admin.key`；
    - 校验 `/health`、`401` 无密钥拦截、`run_command`（确认以 `u0_a*` 运行且 `$HOME` 正确）、`connection_info`、`lan_scan`、`http_request`；
    - 用内嵌 `libcloudflared.so` 起一条临时 Quick Tunnel 验证从公网 `trycloudflare.com` 穿透到手机 `/health` 与 `/mcp`；
-   - 新增：`tcp_probe`、`dns_lookup`；`adb_pair` 能在沙盒内生成主机密钥；Quick Tunnel 遇 trycloudflare 429 限流重试 3 次后只跳过公网这一段（告警，不判失败）；`run_command` 的子进程环境里没有 `SHELLGATE_TOKEN`/`TUNNEL_TOKEN`；`rm -rf` 返回 `confirmation_required` 且目录仍在；带令牌/admin key 的请求头、正文、SSH 密码、ADB 配对码不进 `audit.jsonl`；`lan_scan` 返回 `adb_services`；隧道外访问 `/admin/` 为 404；WebView 无 `ERR_CLEARTEXT_NOT_PERMITTED`；隧道模式（假令牌）`127.0.0.1:8790` 能连、本机 Wi-Fi 地址的 8790 连不上（Android 10+ 应用读不了 `/proc/net/tcp`，改用 `tcp_probe` 实测），看门狗把 `tunnel_protocol=http2` 写回配置；`lan+tunnel` 模式下 Wi-Fi 地址 8790 可连、`/mcp` 无令牌 401、带 `cf-ray` 的 `/admin/` 404、不带的可打开；
+   - 新增：`tcp_probe`、`dns_lookup`；`adb_pair` 能在沙盒内生成主机密钥；Quick Tunnel 遇 trycloudflare 429 限流重试 3 次后只跳过公网这一段（告警，不判失败）；`run_command` 的子进程环境里没有 `SHELLGATE_TOKEN`/`TUNNEL_TOKEN`；`rm -rf` 返回 `confirmation_required` 且目录仍在；带令牌/admin key 的请求头、正文、SSH 密码、ADB 配对码不进 `audit.jsonl`；`lan_scan` 返回 `adb_services`；隧道外访问 `/admin/` 为 404；WebView 无 `ERR_CLEARTEXT_NOT_PERMITTED`；三档监听模式各自验证连通性：本机档 `127.0.0.1` 能连、Wi-Fi 地址连不上、无 cloudflared 进程；本机+局域网档两者都能连、Wi-Fi 上 `/mcp` 无令牌 401、`/admin/` 能开、带 `cf-ray` 的 404、无 cloudflared；本机+局域网+隧道档两者都能连，同一端口经 Quick Tunnel 公网 `/health` 通、`/mcp` 401、`/admin/` 404，受管隧道（假令牌）被看门狗切到 `tunnel_protocol=http2`；旧配置 `net=lan+tunnel` + `host=127.0.0.1` 重启后被改写为 `net=tunnel` 且 Wi-Fi 地址可连（Android 10+ 应用读不了 `/proc/net/tcp`，连通性都用 `tcp_probe` 与 `toybox nc` 实测）；
    - 测试 `/api/restart` 原地 `reexec` 恢复，以及切回桌面后的后台保活。
 
 ---

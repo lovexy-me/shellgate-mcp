@@ -83,7 +83,6 @@ async fn run(s: &Settings, a: &Value) -> Result<Value, String> {
     let tunnel_name = a.get("tunnel_name").and_then(Value::as_str).map(str::to_string);
     let save_token = a.get("save_token").and_then(Value::as_bool).unwrap_or(false);
 
-    let keep_lan = s.net.listens_lan();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
         // 1. verify
         let v = api(&token2, "GET", "/user/tokens/verify", None)?;
@@ -212,8 +211,7 @@ async fn run(s: &Settings, a: &Value) -> Result<Value, String> {
         let mut changes: Vec<(&str, Option<String>)> = vec![
             ("tunnel_token", Some(tunnel_token.clone())),
             ("public_url", Some(public_url.clone())),
-            // keep LAN devices connected when the user already runs lan or lan+tunnel
-            ("net", Some(if keep_lan { "lan+tunnel" } else { "tunnel" }.into())),
+            ("net", Some("tunnel".into())),
         ];
         if save_token {
             changes.push(("cf_api_token", Some(token2.clone())));

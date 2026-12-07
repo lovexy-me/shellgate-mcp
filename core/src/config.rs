@@ -27,15 +27,14 @@ pub const STICK_DIR: &str = "shellgate";
 /// How the HTTP listener is exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetMode {
+    // The three modes nest: each one keeps everything the one before it allows.
     /// 127.0.0.1 only (default); something else (SSH, an external tunnel) publishes it.
     Local,
-    /// 0.0.0.0 so other machines on the same LAN can connect directly; Bearer token enforced.
+    /// Local + 0.0.0.0 so other machines on the same LAN connect directly; Bearer token enforced.
     Lan,
-    /// 127.0.0.1 plus a supervised `cloudflared tunnel run` using SHELLGATE_TUNNEL_TOKEN.
+    /// Lan + a supervised `cloudflared tunnel run` using SHELLGATE_TUNNEL_TOKEN. LAN devices still
+    /// connect directly; /admin on the main port refuses requests that came through the tunnel.
     Tunnel,
-    /// Both at once: 0.0.0.0 for devices on the same LAN (Bearer token enforced) plus the
-    /// supervised cloudflared tunnel. /admin on the main port still refuses tunneled requests.
-    LanTunnel,
 }
 
 impl NetMode {
@@ -44,16 +43,27 @@ impl NetMode {
             NetMode::Local => "local",
             NetMode::Lan => "lan",
             NetMode::Tunnel => "tunnel",
-            NetMode::LanTunnel => "lan+tunnel",
         }
     }
     /// Listens on every interface so LAN devices can connect directly.
     pub fn listens_lan(&self) -> bool {
-        matches!(self, NetMode::Lan | NetMode::LanTunnel)
+        matches!(self, NetMode::Lan | NetMode::Tunnel)
     }
     /// Runs (or expects) a Cloudflare tunnel.
     pub fn uses_tunnel(&self) -> bool {
-        matches!(self, NetMode::Tunnel | NetMode::LanTunnel)
+        matches!(self, NetMode::Tunnel)
+    }
+}
+
+/// The three modes are strict: local listens on loopback only, lan and tunnel on every interface.
+/// An explicit SHELLGATE_HOST is kept only when it agrees with the mode (e.g. one LAN address).
+pub fn net_host(net: NetMode, host: &str) -> String {
+    let h = host.trim();
+    let loopback = h.is_empty() || h == "localhost" || h == "::1" || h.starts_with("127.");
+    match (net.listens_lan(), loopback) {
+        (true, true) => "0.0.0.0".into(),
+        (false, false) => "127.0.0.1".into(),
+        _ => h.to_string(),
     }
 }
 
@@ -63,8 +73,8 @@ pub fn parse_net(raw: &str, tunnel_token: &str) -> Option<NetMode> {
         "" => if tunnel_token.is_empty() { NetMode::Local } else { NetMode::Tunnel },
         "local" | "localhost" | "loopback" => NetMode::Local,
         "lan" => NetMode::Lan,
-        "tunnel" | "cloudflare" | "cf" => NetMode::Tunnel,
-        "lan+tunnel" | "tunnel+lan" | "lan-tunnel" | "lan_tunnel" | "both" => NetMode::LanTunnel,
+        // the old combined spellings are the same thing now that tunnel includes lan
+        "tunnel" | "cloudflare" | "cf" | "lan+tunnel" | "tunnel+lan" | "lan-tunnel" | "both" => NetMode::Tunnel,
         _ => return None,
     })
 }
@@ -368,8 +378,9 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
     }
     // command policy mode; `mode=lan|tunnel|local` is accepted as a friendly alias for net=
     let mut mode = get("SHELLGATE_MODE", "full").to_lowercase();
-    let mut net_raw = get("SHELLGATE_NET", "").to_lowercase();
-    if ["lan", "tunnel", "local", "lan+tunnel", "both"].contains(&mode.as_str()) {
+    let mut net_raw = get("SHELLGATE_NET", "").trim().to_lowercase();
+    let mode_was_net = parse_net(mode.as_str(), "").is_some() && !mode.is_empty();
+    if mode_was_net {
         if net_raw.is_empty() {
             net_raw = mode.clone();
         }
@@ -382,14 +393,24 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
     let tunnel_protocol = get("SHELLGATE_TUNNEL_PROTOCOL", "");
     let net = match parse_net(net_raw.as_str(), &tunnel_token) {
         Some(n) => n,
-        None => return Err(format!("SHELLGATE_NET must be local, lan, tunnel or lan+tunnel (got {net_raw})")),
+        None => return Err(format!("SHELLGATE_NET must be local, lan or tunnel (got {net_raw})")),
     };
     if net.uses_tunnel() && !tunnel_token.is_empty() && looks_like_placeholder(&tunnel_token) {
         return Err("SHELLGATE_TUNNEL_TOKEN is still a template value".into());
     }
-    // tunnel mode stays on loopback: cloudflared reaches 127.0.0.1, and nobody on the same Wi-Fi
-    // can talk to /mcp or /admin directly. net=lan and net=lan+tunnel listen on every interface.
+    // nested modes: local = loopback only; lan and tunnel listen on every interface (Bearer token
+    // enforced), tunnel adds cloudflared on top. (see net_host)
     let default_host = if net.listens_lan() { "0.0.0.0" } else { "127.0.0.1" };
+    let host = net_host(net, &get("SHELLGATE_HOST", default_host));
+    // migrate an old spelling (lan+tunnel, both, cloudflare, mode=lan, ...) to the canonical value
+    if path.exists() && ((!net_raw.is_empty() && net_raw != net.as_str()) || mode_was_net) {
+        let mut ch: Vec<(&str, Option<String>)> = vec![("net", Some(net.as_str().to_string()))];
+        if mode_was_net { ch.push(("mode", Some("full".into()))); }
+        match set_keys(&path, &ch) {
+            Ok(()) => eprintln!("config: net={net_raw} migrated to net={}", net.as_str()),
+            Err(e) => eprintln!("config: could not migrate net={net_raw}: {e}"),
+        }
+    }
 
     let h = platform::home();
     let cfg_dir = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -435,7 +456,7 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
     };
     Ok(Settings {
         token,
-        host: get("SHELLGATE_HOST", default_host),
+        host,
         port: num("SHELLGATE_PORT", 8790),
         mode_allowlist: mode == "allowlist",
         allowed_commands: split(&get("SHELLGATE_ALLOWED_COMMANDS", "")),
@@ -552,16 +573,23 @@ mod tests {
         use super::{parse_net, NetMode};
         assert_eq!(parse_net("", ""), Some(NetMode::Local));
         assert_eq!(parse_net("", "eyJx"), Some(NetMode::Tunnel));
-        for s in ["lan+tunnel", "tunnel+lan", "both", "lan-tunnel"] {
-            let m = parse_net(s, "").unwrap();
-            assert_eq!(m, NetMode::LanTunnel);
-            assert!(m.listens_lan() && m.uses_tunnel());
+        for s in ["tunnel", "lan+tunnel", "tunnel+lan", "both"] {
+            assert_eq!(parse_net(s, ""), Some(NetMode::Tunnel));
+        }
+        for m in [NetMode::Local, NetMode::Lan, NetMode::Tunnel] {
             assert_eq!(parse_net(m.as_str(), ""), Some(m));
         }
+        // nested: tunnel ⊃ lan ⊃ local
         assert!(NetMode::Lan.listens_lan() && !NetMode::Lan.uses_tunnel());
-        assert!(!NetMode::Tunnel.listens_lan() && NetMode::Tunnel.uses_tunnel());
+        assert!(NetMode::Tunnel.listens_lan() && NetMode::Tunnel.uses_tunnel());
         assert!(!NetMode::Local.listens_lan() && !NetMode::Local.uses_tunnel());
         assert_eq!(parse_net("wan", ""), None);
+        use super::net_host;
+        assert_eq!(net_host(NetMode::Local, "0.0.0.0"), "127.0.0.1");
+        assert_eq!(net_host(NetMode::Local, "127.0.0.1"), "127.0.0.1");
+        assert_eq!(net_host(NetMode::Lan, "127.0.0.1"), "0.0.0.0");
+        assert_eq!(net_host(NetMode::Tunnel, "127.0.0.1"), "0.0.0.0");
+        assert_eq!(net_host(NetMode::Tunnel, "192.168.1.5"), "192.168.1.5");
     }
     use super::*;
 

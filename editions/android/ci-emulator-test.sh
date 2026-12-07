@@ -68,11 +68,78 @@ mcp lan_scan '{"targets":"10.0.2.2-3","ports":"53,5037"}'
 out=$(mcp http_request '{"url":"https://www.cloudflare.com/cdn-cgi/trace","max_bytes":200}'); echo "$out"
 echo "$out" | grep -q 'fl='
 
-# cloudflared runs on Android and reaches Cloudflare: quick tunnel to the MCP port
+# WebView admin page loads over loopback http (network security config allows only 127.0.0.1)
+LOGCAT=$(adb logcat -d || true)
+absent -e 'ERR_CLEARTEXT_NOT_PERMITTED' <<<"$LOGCAT"
+
+# ---- the three nested listen modes: 本机 (local) ⊂ 本机+局域网 (lan) ⊂ 本机+局域网+隧道 (tunnel) ----
 LIB=$(adb shell pm dump $P | tr -d '\r' | sed -n 's/^ *legacyNativeLibraryDir=//p' | head -1)/x86_64
 adb shell run-as $P "$LIB/libcloudflared.so" --version
-# stdin must be closed too, or adb shell waits for the background process forever
+LANIP=$(curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | grep -o '"lan_ip":"[0-9.]*"' | cut -d'"' -f4)
+echo "lan_ip=$LANIP"
+test -n "$LANIP"
+status() { curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status; }
+restart_sg() {
+  curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo
+  sleep 4
+  for i in $(seq 1 20); do curl -sf http://127.0.0.1:18790/health && break; sleep 1; done; echo
+}
+setnet() {  # $1 = JSON body for /api/settings
+  curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings -d "$1"; echo
+  restart_sg
+}
+probe() {  # $1 = host; prints how many of 2 connects to :8790 succeeded
+  mcp tcp_probe "{\"host\":\"$1\",\"port\":8790,\"count\":2,\"interval_ms\":0,\"timeout_ms\":1000}" | grep -o '"ok\\*":[0-9]' | head -1 | grep -o '[0-9]$'
+}
+HAVE_NC=; adb shell 'toybox nc --help' >/dev/null 2>&1 && HAVE_NC=1
+http_lan() {  # $1 = request head; prints the status line seen from the Wi-Fi address
+  mcp run_command "{\"command\":\"printf '$1\\\\r\\\\nHost: x\\\\r\\\\n\\\\r\\\\n' | toybox nc -w 3 $LANIP 8790 | head -1\"}"
+}
+lan_http_checks() {  # /mcp needs the token from the LAN; /admin opens for LAN, 404s tunneled requests
+  if [ -z "$HAVE_NC" ]; then echo "::warning::toybox nc missing; skipped the HTTP checks over the Wi-Fi address"; return; fi
+  R=$(http_lan 'POST /mcp HTTP/1.0'); echo "$R" | head -c 300; echo
+  grep -q ' 401' <<<"$R"
+  R=$(http_lan 'GET /admin/ HTTP/1.0'); echo "$R" | head -c 300; echo
+  grep -q ' 200\| 30[1278]' <<<"$R"
+  R=$(http_lan 'GET /admin/ HTTP/1.0\\r\\ncf-ray: 1-SJC'); echo "$R" | head -c 300; echo
+  grep -q ' 404' <<<"$R"
+}
+no_cloudflared() { if adb shell "run-as $P pgrep -f '[l]ibcloudflared[.]so'" >/dev/null 2>&1; then echo "UNEXPECTED: cloudflared running"; exit 1; fi; }
+
+# mode 1 本机: loopback only, the Wi-Fi address refuses, no tunnel
+setnet '{"net":"local","tunnel_token":"","tunnel_protocol":"auto"}'
+status | grep -q '"net":"local"'
+test "$(probe 127.0.0.1)" = 2
+test "$(probe "$LANIP")" = 0
+no_cloudflared
+echo "mode 1 本机: 127.0.0.1 yes, $LANIP no"
+
+# mode 2 本机+局域网: loopback and the Wi-Fi address, still no tunnel
+setnet '{"net":"lan"}'
+ST=$(status); echo "$ST" | grep -o '"net":"[^"]*"\|"lan_url":"[^"]*"'
+echo "$ST" | grep -q '"net":"lan"'
+echo "$ST" | grep -q '"lan_url":"http://'"$LANIP"':8790/mcp"'
+test "$(probe 127.0.0.1)" = 2
+test "$(probe "$LANIP")" = 2
+lan_http_checks
+no_cloudflared
+echo "mode 2 本机+局域网: 127.0.0.1 yes, $LANIP yes, no tunnel"
+
+# mode 3 本机+局域网+隧道: loopback, the Wi-Fi address, and a public tunnel.
+# The supervised tunnel gets a token-shaped value Cloudflare rejects (built here so no token-like
+# literal is committed): this proves supervision and the http2 fallback. Public reachability is
+# proven with a quick tunnel to the same port, since CI has no Cloudflare account.
+FAKE=$(printf '{"a":"ci-%s"}' not-a-real-tunnel | base64 | tr -d '=\n')
+setnet "{\"net\":\"tunnel\",\"tunnel_token\":\"$FAKE\"}"
+ST=$(status); echo "$ST" | grep -o '"net":"[^"]*"\|"lan_url":"[^"]*"'
+echo "$ST" | grep -q '"net":"tunnel"'
+echo "$ST" | grep -q '"lan_url":"http://'"$LANIP"':8790/mcp"'
+test "$(probe 127.0.0.1)" = 2
+test "$(probe "$LANIP")" = 2
+lan_http_checks
+echo "mode 3 本机+局域网+隧道: 127.0.0.1 yes, $LANIP yes"
 # trycloudflare.com rate-limits shared CI IPs (HTTP 429); retry, and only skip the public leg on a 429
+# stdin must be closed too, or adb shell waits for the background process forever
 URL=; LIMITED=
 for attempt in 1 2 3; do
   adb shell run-as $P pkill -f 'libcloudflared.so tunnel --no-autoupdate --url' || true
@@ -90,76 +157,38 @@ for attempt in 1 2 3; do
 done
 adb shell run-as $P cat files/logs/quick.log | tail -12
 if [ -z "$URL" ] && [ -n "$LIMITED" ]; then
-  echo "::warning::trycloudflare.com rate-limited this runner (429); public quick-tunnel leg skipped"
+  echo "::warning::trycloudflare.com rate-limited this runner (429); public tunnel leg skipped"
 else
   test -n "$URL"
   ok=
   for i in $(seq 1 20); do curl -sf "$URL/health" && { ok=1; break; }; sleep 3; done
-  test -n "$ok"; echo; echo "quick tunnel from Android works"
-  # through the tunnel, MCP still needs the token
+  test -n "$ok"; echo
+  # through the tunnel, MCP still needs the token, and the admin page (mounted in this mode) 404s
   test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -d '{}')" = 401
-  # the admin page is never served through the tunnel
   test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/admin/")" = 404
+  echo "mode 3 本机+局域网+隧道: public tunnel yes (/mcp 401 without token, /admin 404)"
 fi
 adb shell run-as $P pkill -f 'libcloudflared.so tunnel --no-autoupdate --url' || true
-
-# WebView admin page loads over loopback http (network security config allows only 127.0.0.1)
-LOGCAT=$(adb logcat -d || true)
-absent -e 'ERR_CLEARTEXT_NOT_PERMITTED' <<<"$LOGCAT"
-
-# tunnel mode: listens on loopback only, and the watchdog moves a failing tunnel to http2
-# a syntactically token-shaped value that Cloudflare rejects (built here so no token-like literal is committed)
-FAKE=$(printf '{"a":"ci-%s"}' not-a-real-tunnel | base64 | tr -d '=\n')
-curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
-  -d "{\"net\":\"tunnel\",\"tunnel_token\":\"$FAKE\"}"; echo
-curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo
-sleep 6
-curl -sf http://127.0.0.1:18790/health; echo
-# apps cannot read /proc/net/tcp on Android 10+, so test it functionally:
-# loopback answers, the emulator's own Wi-Fi address does not
-LANIP=$(curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | grep -o '"lan_ip":"[0-9.]*"' | cut -d'"' -f4)
-echo "lan_ip=$LANIP"
-test -n "$LANIP"
-mcp tcp_probe '{"host":"127.0.0.1","port":8790,"count":2,"interval_ms":0}' | grep -q '"ok\\*":2'
-LANP=$(mcp tcp_probe "{\"host\":\"$LANIP\",\"port\":8790,\"count\":2,\"interval_ms\":0,\"timeout_ms\":1000}" || true)
-echo "$LANP" | head -c 300; echo
-grep -q '"ok\\*":0' <<<"$LANP"
-echo "tunnel mode listens on loopback only"
 ok=
 for i in $(seq 1 60); do
   adb shell run-as $P cat files/shellgate.env | tr -d '\r' | grep -q '^tunnel_protocol=http2' && { ok=1; break; }; sleep 3
 done
-adb shell run-as $P cat files/logs/shellgate.log | grep -i 'tunnel mode' | tail -8
-test -n "$ok"; echo "watchdog switched the tunnel to http2"
-curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status | grep -o '"protocol":"[a-z0-9]*"'
+adb shell run-as $P cat files/logs/shellgate.log | grep -iE 'tunnel mode|LAN:' | tail -8
+test -n "$ok"; echo "watchdog switched the supervised tunnel to http2"
+status | grep -o '"protocol":"[a-z0-9]*"'
 
-# lan+tunnel: same fake tunnel token, but the Wi-Fi address answers too (token still required),
-# and /admin on the main port still 404s anything carrying Cloudflare tunnel headers
-curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
-  -d "{\"net\":\"lan+tunnel\",\"tunnel_token\":\"$FAKE\"}"; echo
-curl -sf -X POST -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/restart; echo
-sleep 6
-ST=$(curl -sf -H "x-admin-key: $KEY" http://127.0.0.1:18791/api/status)
-echo "$ST" | grep -o '"net":"[^"]*"\|"lan_url":"[^"]*"'
-echo "$ST" | grep -q '"net":"lan+tunnel"'
-echo "$ST" | grep -q '"lan_url":"http://'"$LANIP"':8790/mcp"'
-adb shell run-as $P cat files/logs/shellgate.log | grep -E 'lan mode|tunnel' | tail -6
-mcp tcp_probe "{\"host\":\"$LANIP\",\"port\":8790,\"count\":2,\"interval_ms\":0,\"timeout_ms\":1000}" | grep -q '"ok\\*":2'
-echo "lan+tunnel answers on $LANIP:8790"
-http_lan() {  # $1 = request head; prints the status line seen from the Wi-Fi address
-  mcp run_command "{\"command\":\"printf '$1\\\\r\\\\nHost: x\\\\r\\\\n\\\\r\\\\n' | toybox nc -w 3 $LANIP 8790 | head -1\"}"
-}
-if adb shell 'toybox nc --help' >/dev/null 2>&1; then
-  R=$(http_lan 'POST /mcp HTTP/1.0'); echo "$R" | head -c 300; echo
-  grep -q ' 401' <<<"$R"
-  R=$(http_lan 'GET /admin/ HTTP/1.0\\r\\ncf-ray: 1-SJC'); echo "$R" | head -c 300; echo
-  grep -q ' 404' <<<"$R"
-  R=$(http_lan 'GET /admin/ HTTP/1.0'); echo "$R" | head -c 300; echo
-  grep -q ' 200\| 30[1278]' <<<"$R"
-  echo "lan+tunnel: /mcp needs the token, /admin 404s tunneled requests"
-else
-  echo "::warning::toybox nc missing; skipped the HTTP checks over the Wi-Fi address"
-fi
+# migration: an old combined value and an old loopback host land on mode 3 listening on 0.0.0.0
+adb shell run-as $P sh -c "'sed -i -E \"s/^(SHELLGATE_)?[Nn][Ee][Tt]=.*/net=lan+tunnel/\" files/shellgate.env; echo host=127.0.0.1 >> files/shellgate.env'"
+adb shell run-as $P cat files/shellgate.env | tr -d '\r' | grep -E '^(net|host)='
+restart_sg
+adb shell run-as $P cat files/shellgate.env | tr -d '\r' | grep -E '^(net|host)='
+adb shell run-as $P cat files/shellgate.env | tr -d '\r' | grep -q '^net=tunnel$'
+status | grep -q '"net":"tunnel"'
+test "$(probe "$LANIP")" = 2
+adb shell run-as $P sh -c "'sed -i \"/^host=127.0.0.1\$/d\" files/shellgate.env'"
+echo "old net=lan+tunnel migrated to net=tunnel"
+
+# back to mode 1
 curl -sf -X POST -H "x-admin-key: $KEY" -H 'content-type: application/json' http://127.0.0.1:18791/api/settings \
   -d '{"net":"local","tunnel_token":"","tunnel_protocol":"auto"}'; echo
 

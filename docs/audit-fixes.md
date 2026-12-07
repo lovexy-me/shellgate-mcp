@@ -188,12 +188,12 @@ SHELLGATE_BIN=core/target/release/shellgate pytest -q tests/test_e2e.py
 
 ### [P2-03] 零依赖防篡改哈希链审计日志
 
-- **复用现有 `sha2` crate（零体积增量）**：在 [core/src/audit.rs](file:///data/home/shellgate-mcp/core/src/audit.rs) 与 Python `audit.py` 中可选开启 `SHELLGATE_AUDIT_CHAIN=1`，每条 JSONL 增加 `seq` 与 `prev`（上一行 SHA-256），轮转 `.jsonl.1` 时在新文件首行记录锚点；`audit_tail` 返回 `chain_ok` 校验状态。
+- **复用现有 `sha2` crate（零体积增量）**：在 [core/src/audit.rs](../core/src/audit.rs) 与 Python `audit.py` 中可选开启 `SHELLGATE_AUDIT_CHAIN=1`，每条 JSONL 增加 `seq` 与 `prev`（上一行 SHA-256），轮转 `.jsonl.1` 时在新文件首行记录锚点；`audit_tail` 返回 `chain_ok` 校验状态。
 
 ### [P2-04] 内网诊断增强（`tcp_probe` / `dns_lookup`）—— 零新依赖赋能 Android & WinPE 跳板
 
 - **背景**：Android（未 root）和精简 WinPE 缺少 `ping`/`mtr`/`dig`。
-- **设计**：在现有 `net-tools`（[core/src/lan.rs](file:///data/home/shellgate-mcp/core/src/lan.rs)）复用 Tokio `TcpStream` 和系统 DNS 解析器增加：
+- **设计**：在现有 `net-tools`（[core/src/lan.rs](../core/src/lan.rs)）复用 Tokio `TcpStream` 和系统 DNS 解析器增加：
   - `tcp_probe(host, port, count=5, interval_ms=200)`：无需 root ICMP 权限即可测得 `min/avg/max/p95` RTT、抖动与失败率，直接服务于局域网/路由器卡顿诊断。
   - `dns_lookup(name)`：探测 DNS 解析耗时与结果（区分带宽问题还是 DNS 慢）。
 

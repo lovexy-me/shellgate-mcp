@@ -1,0 +1,234 @@
+name: Release (all platforms)
+# One release v<cargo version> with every platform's build. Tests are not repeated here: dispatch it
+# only for a commit on main whose CI and Android (emulator e2e) runs passed, and pass that Android run
+# so its tested APK is the one published.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag, v<core/Cargo.toml version>"
+        required: true
+      android_run_id:
+        description: "id of the passed Android workflow run for this commit (its APK is published)"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+          echo "cargo $V tag ${{ inputs.tag }}"; [ "${{ inputs.tag }}" = "v$V" ]
+          [ "$GITHUB_REF" = refs/heads/main ]
+
+  openwrt:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-unknown-linux-musl, arch: aarch64_cortex-a53 }            # MT7981 (360 T7), MT7986, IPQ807x
+          - { target: armv7-unknown-linux-musleabihf, arch: arm_cortex-a7_neon-vfpv4 }  # IPQ40xx
+          - { target: x86_64-unknown-linux-musl, arch: x86_64 }                         # x86 soft routers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: pip install ziglang cargo-zigbuild
+      - working-directory: core
+        run: cargo zigbuild --release --no-default-features --features edition-openwrt --target ${{ matrix.target }}
+      - name: binary + ipk
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+          B=core/target/${{ matrix.target }}/release/shellgate
+          mkdir -p out; cp $B out/shellgate-openwrt-${{ matrix.target }}
+          R=$(mktemp -d); mkdir -p $R/data/usr/bin $R/data/etc/init.d $R/data/etc/shellgate $R/control
+          install -m755 $B $R/data/usr/bin/shellgate
+          install -m755 editions/openwrt/files/shellgate.init $R/data/etc/init.d/shellgate
+          install -m600 editions/openwrt/files/env.example $R/data/etc/shellgate/env.example
+          SZ=$(du -sk $R/data | cut -f1)
+          cat > $R/control/control <<EOF
+          Package: shellgate
+          Version: $V-1
+          Depends: libc
+          Architecture: ${{ matrix.arch }}
+          Installed-Size: $((SZ*1024))
+          Section: utils
+          Maintainer: ShellGate
+          Description: ShellGate MCP server for OpenWrt (remote shell and tools over MCP, server-side redaction)
+          EOF
+          sed -i 's/^          //' $R/control/control
+          cat > $R/control/postinst <<'EOF'
+          #!/bin/sh
+          [ -n "$IPKG_INSTROOT" ] && exit 0
+          C=/etc/shellgate/env
+          if [ ! -f $C ]; then
+            T="$(head -c 64 /dev/urandom | md5sum | cut -c1-32)$(head -c 64 /dev/urandom | md5sum | cut -c1-32)"
+            sed "s|^SHELLGATE_TOKEN=.*|SHELLGATE_TOKEN=$T|" /etc/shellgate/env.example > $C; chmod 600 $C
+            echo "ShellGate: token written to $C (shown only there)"
+          fi
+          /etc/init.d/shellgate enable; /etc/init.d/shellgate restart
+          exit 0
+          EOF
+          cat > $R/control/prerm <<'EOF'
+          #!/bin/sh
+          [ -n "$IPKG_INSTROOT" ] && exit 0
+          /etc/init.d/shellgate stop 2>/dev/null; /etc/init.d/shellgate disable 2>/dev/null
+          exit 0
+          EOF
+          sed -i 's/^          //' $R/control/postinst $R/control/prerm; chmod 755 $R/control/postinst $R/control/prerm
+          echo 2.0 > $R/debian-binary
+          (cd $R/control && tar --owner=0 --group=0 -czf ../control.tar.gz ./*)
+          (cd $R/data && tar --owner=0 --group=0 -czf ../data.tar.gz ./*)
+          (cd $R && tar --owner=0 --group=0 -czf "$OLDPWD/out/shellgate_${V}-1_${{ matrix.arch }}.ipk" ./debian-binary ./control.tar.gz ./data.tar.gz)
+          tar -xzOf out/*.ipk ./control.tar.gz | tar -xzO ./control
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rel-openwrt-${{ matrix.arch }}
+          path: out/*
+
+  pc:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu,i686-pc-windows-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - run: pip install ziglang cargo-zigbuild
+      - working-directory: core
+        run: |
+          for t in x86_64-pc-windows-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            cargo zigbuild --release --no-default-features --features edition-portable --target $t
+          done
+          cargo zigbuild --release --no-default-features --features edition-pe --target x86_64-pc-windows-gnu --target-dir target-pe
+          cargo zigbuild --release --no-default-features --features edition-pe --target i686-pc-windows-gnu --target-dir target-pe
+      - name: package (portable with the latest cloudflared, PE exe + kit)
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+          CF=https://github.com/cloudflare/cloudflared/releases/latest/download
+          pk() { d=pkg/$1; mkdir -p $d; cp "$2" $d/; curl -fsSL -o "$d/$4" "$CF/$3"; chmod +x $d/* 2>/dev/null || true; cp editions/portable/README.txt $d/; }
+          pk shellgate-portable-$V-windows-x64 core/target/x86_64-pc-windows-gnu/release/shellgate.exe cloudflared-windows-amd64.exe cloudflared.exe
+          pk shellgate-portable-$V-linux-x64 core/target/x86_64-unknown-linux-musl/release/shellgate cloudflared-linux-amd64 cloudflared
+          pk shellgate-portable-$V-linux-arm64 core/target/aarch64-unknown-linux-musl/release/shellgate cloudflared-linux-arm64 cloudflared
+          mkdir out
+          (cd pkg && zip -qr ../out/shellgate-portable-$V-windows-x64.zip shellgate-portable-$V-windows-x64 \
+            && tar czf ../out/shellgate-portable-$V-linux-x64.tar.gz shellgate-portable-$V-linux-x64 \
+            && tar czf ../out/shellgate-portable-$V-linux-arm64.tar.gz shellgate-portable-$V-linux-arm64)
+          cp core/target-pe/x86_64-pc-windows-gnu/release/shellgate.exe out/shellgate-pe-$V-windows-x64.exe
+          cp core/target-pe/i686-pc-windows-gnu/release/shellgate.exe out/shellgate-pe-$V-windows-x86.exe
+          (cd editions/pe && zip -qr ../../out/shellgate-pe-kit-$V.zip pe-build pe-autostart README.md)
+          ls -la out
+      - name: smoke test (linux x64)
+        run: |
+          d=$(ls -d pkg/*linux-x64); cd $d
+          (SHELLGATE_PORT=18790 SHELLGATE_ADMIN_PORT=18791 ./shellgate > run.log 2>&1 &); sleep 2
+          curl -sf http://127.0.0.1:18790/health; ./cloudflared --version
+      - uses: actions/upload-artifact@v4
+        with: { name: rel-pc, path: out/* }
+
+  macos:
+    needs: check
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - working-directory: core
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --no-default-features --features edition-portable --target $t
+          done
+      - name: package + smoke test (arm64)
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+          CF=https://github.com/cloudflare/cloudflared/releases/latest/download
+          mkdir out
+          for a in arm64:aarch64-apple-darwin x64:x86_64-apple-darwin; do
+            n=${a%%:*}; t=${a#*:}; d=pkg/shellgate-portable-$V-macos-$n; mkdir -p $d
+            cp core/target/$t/release/shellgate $d/; cp editions/portable/README.txt $d/
+            cfa=$([ $n = arm64 ] && echo arm64 || echo amd64)
+            curl -fsSL "$CF/cloudflared-darwin-$cfa.tgz" | tar xz -C $d
+            (cd pkg && tar czf ../out/shellgate-portable-$V-macos-$n.tar.gz shellgate-portable-$V-macos-$n)
+          done
+          cd pkg/shellgate-portable-$V-macos-arm64
+          (SHELLGATE_PORT=18790 SHELLGATE_ADMIN_PORT=18791 ./shellgate > run.log 2>&1 &); sleep 3
+          curl -sf http://127.0.0.1:18790/health
+          cd ../.. && ls -la out
+      - uses: actions/upload-artifact@v4
+        with: { name: rel-macos, path: out/* }
+
+  wsl:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install build && python -m build --sdist --wheel --outdir out editions/wsl
+      - uses: actions/upload-artifact@v4
+        with: { name: rel-wsl, path: out/* }
+
+  android:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: apk
+          run-id: ${{ inputs.android_run_id }}
+          github-token: ${{ github.token }}
+      - run: |
+          mkdir out; cp apk/shellgate-android-*.apk out/
+          unzip -l out/*.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64)/libshellgate.so'
+          test "$(unzip -l out/*.apk | grep -cE 'lib/(arm64-v8a|armeabi-v7a|x86_64)/libshellgate.so')" = 3
+      - uses: actions/upload-artifact@v4
+        with: { name: rel-android, path: out/* }
+
+  release:
+    needs: [check, openwrt, pc, macos, wsl, android]
+    if: always() && needs.check.result == 'success' && needs.openwrt.result == 'success' && needs.pc.result == 'success' && needs.wsl.result == 'success' && needs.android.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: rel-*, path: dist, merge-multiple: true }
+      - name: checksums
+        run: |
+          cd dist
+          for f in *; do sha256sum "$f" > "$f.sha256"; done
+          sha256sum $(ls | grep -v '\.sha256$') > SHA256SUMS
+          cat SHA256SUMS
+      - name: sensitive-value scan (names, notes, text inside packages)
+        run: |
+          N=docs/release-notes/${{ inputs.tag }}.md
+          test -s "$N"
+          # tokens, keys, JWT-ish tunnel tokens, MACs, public IPv4 (private, loopback, docs ranges allowed)
+          PAT='(ghp_|gho_|github_pat_|cfut_|sk-[A-Za-z0-9]{16}|eyJ[A-Za-z0-9_-]{20}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})'
+          scan() { grep -EIn "$PAT" "$@" && { echo "::error::sensitive-looking value"; exit 1; } || true; }
+          ls dist | scan -
+          scan "$N"
+          ip() { grep -EoIh '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$@" | sort -u | grep -Ev '^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|255\.|1\.1\.1\.1$|8\.8\.8\.8$|1\.2\.3\.4$)' || true; }
+          test -z "$(ip "$N")" || { echo "::error::public IP in the release notes"; exit 1; }
+          T=$(mktemp -d)
+          for f in dist/*.tar.gz; do tar xzf "$f" -C $T; done
+          for f in dist/*.zip; do unzip -qo "$f" -d $T; done
+          for f in $T/*/README* $T/pe-build/*.ps1 $T/pe-autostart/*; do [ -f "$f" ] && scan "$f"; done
+          echo "scan clean"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ShellGate ${{ inputs.tag }}
+          body_path: docs/release-notes/${{ inputs.tag }}.md
+          prerelease: false
+          make_latest: true
+          files: dist/*

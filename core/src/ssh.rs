@@ -572,17 +572,17 @@ mod tests {
         let kh = dir.join("ssh_known_hosts");
 
         // First connect records fingerprint
-        verify_or_record_host_key(&kh, "192.168.2.1:22", "SHA256:aaa", None, false).unwrap();
-        verify_or_record_host_key(&kh, "192.168.2.1:22", "SHA256:aaa", Some("SHA256:aaa"), false).unwrap();
+        verify_or_record_host_key(&kh, "192.168.1.1:22", "SHA256:aaa", None, false).unwrap();
+        verify_or_record_host_key(&kh, "192.168.1.1:22", "SHA256:aaa", Some("SHA256:aaa"), false).unwrap();
 
         // Expected mismatch rejected before recording
-        assert!(verify_or_record_host_key(&kh, "192.168.2.2:22", "SHA256:bbb", Some("SHA256:other"), false).is_err());
+        assert!(verify_or_record_host_key(&kh, "192.168.1.2:22", "SHA256:bbb", Some("SHA256:other"), false).is_err());
 
         // Key change rejected unless explicitly accepted
-        let err = verify_or_record_host_key(&kh, "192.168.2.1:22", "SHA256:evil", None, false).unwrap_err();
+        let err = verify_or_record_host_key(&kh, "192.168.1.1:22", "SHA256:evil", None, false).unwrap_err();
         assert!(err.contains("CHANGED"));
-        verify_or_record_host_key(&kh, "192.168.2.1:22", "SHA256:new", None, true).unwrap();
-        verify_or_record_host_key(&kh, "192.168.2.1:22", "SHA256:new", None, false).unwrap();
+        verify_or_record_host_key(&kh, "192.168.1.1:22", "SHA256:new", None, true).unwrap();
+        verify_or_record_host_key(&kh, "192.168.1.1:22", "SHA256:new", None, false).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

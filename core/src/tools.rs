@@ -2002,7 +2002,7 @@ mod tests {
 
     #[test]
     fn audit_args_scrub_secrets() {
-        let a = serde_json::json!({"host": "192.168.2.1", "password": "secret", "code": "123456", "confirm_code": "abcdef"});
+        let a = serde_json::json!({"host": "192.168.1.1", "password": "secret", "code": "123456", "confirm_code": "abcdef"});
         let s = super::scrub_logged_args("ssh_exec", &a);
         assert_eq!(s["password"], "<redacted>");
         assert_eq!(s["code"], "123456"); // only adb_pair's code is a credential

@@ -27,19 +27,20 @@ if [ -n "$1" ]; then
 	echo "==> Installing $1"
 	cp "$1" "$BIN.new"
 else
-	# Releases are per edition (openwrt-v*, pe-v*, wsl-v*): pick the newest openwrt-v* tag,
-	# or the one given in SHELLGATE_TAG. Falls back to the pre-split asset name in the latest release.
+	# Pick the newest release that carries router binaries: an all-platform release (v0.4.2 and
+	# later) or a per-edition openwrt-v* one, or the tag given in SHELLGATE_TAG. Falls back to the
+	# pre-split asset name in the latest release.
 	TAG="${SHELLGATE_TAG:-}"
 	if [ -z "$TAG" ]; then
 		fetch "https://api.github.com/repos/$REPO/releases?per_page=30" /tmp/sg-releases.json 2>/dev/null || true
-		TAG=$(sed -n 's/.*"tag_name": *"\(openwrt-v[^"]*\)".*/\1/p' /tmp/sg-releases.json 2>/dev/null | head -1)
+		TAG=$(sed -n 's/.*"tag_name": *"\(\(openwrt-\)\{0,1\}v[0-9][^"]*\)".*/\1/p' /tmp/sg-releases.json 2>/dev/null | head -1)
 		rm -f /tmp/sg-releases.json
 	fi
 	if [ -n "$TAG" ]; then
 		echo "==> Downloading $TAG shellgate-openwrt-$TARGET"
 		fetch "https://github.com/$REPO/releases/download/$TAG/shellgate-openwrt-$TARGET" "$BIN.new"
 	else
-		echo "==> No openwrt-v* release found; trying shellgate-$TARGET from the latest release"
+		echo "==> No release with router binaries found; trying shellgate-$TARGET from the latest release"
 		fetch "https://github.com/$REPO/releases/latest/download/shellgate-$TARGET" "$BIN.new"
 	fi
 fi

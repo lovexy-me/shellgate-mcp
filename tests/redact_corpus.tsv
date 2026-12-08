@@ -109,3 +109,6 @@ pass colon	login pass: Hunter3TEST	login pass: <x>
 bypass not secret	bypass: on	bypass: on
 glued private ip kept	speederv2 -s -l0.0.0.0:123 -r127.0.0.1:58686 -f 20:10	speederv2 -s -l0.0.0.0:123 -r127.0.0.1:58686 -f 20:10
 curl -k untouched	curl -k https://x.example.org/a	curl -k https://x.example.org/a
+admin url key	admin page: http://127.0.0.1:8791/#k=0123456789abcdef0123456789abcdef01234567	admin page: http://127.0.0.1:8791/#k=<x>
+admin url query	open http://127.0.0.1:8791/?admin_key=AbCdEf0123456789xyz now	open http://127.0.0.1:8791/?admin_key=<x> now
+short k kept	see /page?k=abc and #k=12	see /page?k=abc and #k=12

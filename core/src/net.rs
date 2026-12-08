@@ -198,7 +198,8 @@ pub fn effective_protocol() -> String {
 async fn watch_no_connection(state_dir: &str, grace: Duration) {
     let mut down_since = std::time::Instant::now();
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // one look every 30 s is enough against a 90 s grace (was 10 s: fewer idle wake-ups)
+        tokio::time::sleep(Duration::from_secs(30)).await;
         if tunnel_log_state(state_dir).0 > 0 {
             down_since = std::time::Instant::now();
         } else if down_since.elapsed() >= grace {

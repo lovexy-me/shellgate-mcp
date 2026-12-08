@@ -86,6 +86,7 @@ _EXTRA_SPEC = [
     ("cookie_header", r"(?im)^([ \t<>]*(?:set-cookie|cookie)[ \t]*:[ \t]*)([^\r\n]+)", 2, "<x>", "secret", None, None, False),
     ("cookie_quoted", r"(?i)([\"'](?:set-)?cookie[\"'][ \t]*:[ \t]*)(\"[^\"\n]*\"|'[^'\n]*')", 2, "=", "secret", None, None, False),
     ("chap_secrets", r"(?m)^([ \t]*\"[^\"\n]+\"[ \t]+(?:\*|\"[^\"\n]*\"|[^\s\"]+)[ \t]+)(\"[^\"\n]+\")", 2, "=", "secret", None, None, False),
+    ("url_key", r"([#?&](?:k|admin_key)=)([A-Za-z0-9_-]{16,})", 2, "<x>", "secret", None, "", False),
     ("hex_in_key_ctx", r"(?i)\b(?:key|token|secret|password|passwd|psk|hmac|apikey)\b[^\n]{0,24}?([0-9a-fA-F]{32,128})", 1, "<x>", "secret", "", "", False),
     ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})", 0, "<email>", "pii", ".%+-", "", True),
     ("cn_mobile", r"(?:\+?86[- ]?)?1[3-9][0-9](?:[- ]?[0-9]{4}){2}", 0, "<phone>", "pii", "._+/:-", "._", True),

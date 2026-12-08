@@ -464,7 +464,8 @@ async fn serve(settings: config::Settings, open_admin: bool) {
     if net_settings.admin_port != 0 {
         let key = admin::ensure_key(&net_settings);
         let url = format!("http://127.0.0.1:{}/#k={key}", net_settings.admin_port);
-        eprintln!("admin page: {url}");
+        // the key stays out of the log (logread, log files and tool output may be read remotely)
+        eprintln!("admin page: http://127.0.0.1:{}/ (key in admin.key in the state directory)", net_settings.admin_port);
         tokio::spawn(admin::serve(net_settings.clone()));
         if open_admin && !cfg!(target_os = "android") && config::var("SHELLGATE_NO_BROWSER").is_none() {
             open_browser(&url);

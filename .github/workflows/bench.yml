@@ -1,0 +1,27 @@
+name: Bench
+# Before/after numbers on Linux x64: the v0.4.2 release binary against this commit's build of the
+# same edition, on the same runner, with bench/bench.py. Runs on perf-* branches or by hand.
+on:
+  push:
+    branches: ["perf-*"]
+    paths: ["core/**", "bench/**", ".github/workflows/bench.yml"]
+  workflow_dispatch:
+jobs:
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: pip install ziglang cargo-zigbuild
+      - working-directory: core
+        run: cargo zigbuild --release --no-default-features --features edition-portable --target x86_64-unknown-linux-musl
+      - name: bench (base = v0.4.2 release, new = this commit)
+        run: |
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/v0.4.2/shellgate-portable-0.4.2-linux-x64.tar.gz | tar xz
+          cp shellgate-portable-0.4.2-linux-x64/shellgate base; cp core/target/x86_64-unknown-linux-musl/release/shellgate new
+          for b in base new; do python3 bench/bench.py --bin ./$b --idle 30 --n 200 --json bench-$b.json > /dev/null; echo "bench $b: $(cat bench-$b.json)"; done
+          for b in base new; do python3 bench/bench.py --bin ./$b --idle 1 --n 20 --redact 0 --json r0-$b.json > /dev/null; echo "redact-off $b: $(cat r0-$b.json)"; done
+      - uses: actions/upload-artifact@v4
+        with: { name: bench-linux-x64, path: "*.json" }

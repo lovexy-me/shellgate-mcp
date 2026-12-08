@@ -85,7 +85,11 @@ def bench(c, logf, n, smallf):
 
 def adb_stats(pkg, pid):
     """proc_stats over adb (run-as: the app's own process)."""
-    sh = lambda c: subprocess.run(["adb", "shell", f"run-as {pkg} sh -c '{c}'"], capture_output=True, text=True).stdout
+    # a release APK is not debuggable: run-as fails, so the caller runs `adb root` and sets SG_ADB_ROOT=1
+    if os.environ.get("SG_ADB_ROOT"):
+        sh = lambda c: subprocess.run(["adb", "shell", f"sh -c '{c}'"], capture_output=True, text=True).stdout
+    else:
+        sh = lambda c: subprocess.run(["adb", "shell", f"run-as {pkg} sh -c '{c}'"], capture_output=True, text=True).stdout
     out = sh(f"cat /proc/{pid}/stat; for t in /proc/{pid}/task/*; do grep ctxt_switches $t/status; done; grep -E \"VmRSS|VmHWM\" /proc/{pid}/status; ls /proc/{pid}/task | wc -l")
     lines = out.strip().splitlines()
     st = lines[0].rsplit(")", 1)[1].split()

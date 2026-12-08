@@ -1,5 +1,5 @@
 name: Release (all platforms)
-# One release v<cargo version> with every platform's build. Tests are not repeated here: dispatch it
+# One release v<cargo version> with every platform's build (dispatched on another branch: artifacts only). Tests are not repeated here: dispatch it
 # only for a commit on main whose CI and Android (emulator e2e) runs passed, and pass that Android run
 # so its tested APK is the one published.
 on:
@@ -22,7 +22,8 @@ jobs:
       - run: |
           V=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
           echo "cargo $V tag ${{ inputs.tag }}"; [ "${{ inputs.tag }}" = "v$V" ]
-          [ "$GITHUB_REF" = refs/heads/main ]
+          # from any other branch the run only builds the artifacts (no tag, no release)
+          [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::not main: artifacts only, no release"
 
   openwrt:
     needs: check
@@ -162,7 +163,7 @@ jobs:
 
   release:
     needs: [check, openwrt, pc, wsl, android]
-    if: always() && needs.check.result == 'success' && needs.openwrt.result == 'success' && needs.pc.result == 'success' && needs.wsl.result == 'success' && needs.android.result == 'success'
+    if: always() && github.ref == 'refs/heads/main' && needs.check.result == 'success' && needs.openwrt.result == 'success' && needs.pc.result == 'success' && needs.wsl.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

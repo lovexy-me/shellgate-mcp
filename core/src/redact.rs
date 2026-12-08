@@ -67,34 +67,40 @@ fn mac_tag(hex12: &str) -> String {
     format!("<mac:{:06x}>", h.finish() & 0xff_ffff)
 }
 
+/// Compile a redaction pattern with a small lazy-DFA cache: the default (2 MB per pattern) let a
+/// big output grow the process by several MB; 256 KB keeps the speed on logs and caps the memory.
+fn re_new(p: &str) -> Result<Regex, regex::Error> {
+    regex::RegexBuilder::new(p).dfa_size_limit(256 << 10).build()
+}
+
 fn rx() -> &'static Rx {
     static R: OnceLock<Rx> = OnceLock::new();
     R.get_or_init(|| Rx {
-        pem: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
-        kv: Regex::new(&format!(
+        pem: re_new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+        kv: re_new(&format!(
             r#"(?i)([A-Za-z0-9_.-]*?)({SECRET_NAMES})(["']?[ \t]*[:=][ \t]*)("[^"\n]*"|'[^'\n]*'|(?:bearer|basic)[ \t]+[^\s"',;]+|[^\s"',;]+)"#
         )).unwrap(),
-        uci: Regex::new(&format!(
+        uci: re_new(&format!(
             r#"(?i)\b(option|list)([ \t]+)({SECRET_NAMES})([ \t]+)('[^'\n]*'|"[^"\n]*"|[^\s'"]+)"#
         )).unwrap(),
-        bearer: Regex::new(r"(?i)\b(bearer)([ \t]+)([A-Za-z0-9._~+/=-]{8,})").unwrap(),
-        jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*").unwrap(),
-        vendor: Regex::new(r"(?:sk-(?:proj-|ant-|or-)?|gsk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abposr]-|ibp_|cfat_|cfut_|glpat-|hf_|xai-|AIza)[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}").unwrap(),
-        cli_pw: Regex::new(r#"\b(mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|sshpass)\b([^\n|;&]*?[ \t]-p)([ \t]*)([^\s'"]+|'[^'\n]*'|"[^"\n]*")"#).unwrap(),
-        uuid: Regex::new(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}").unwrap(),
-        ipv4: Regex::new(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}").unwrap(),
+        bearer: re_new(r"(?i)\b(bearer)([ \t]+)([A-Za-z0-9._~+/=-]{8,})").unwrap(),
+        jwt: re_new(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*").unwrap(),
+        vendor: re_new(r"(?:sk-(?:proj-|ant-|or-)?|gsk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abposr]-|ibp_|cfat_|cfut_|glpat-|hf_|xai-|AIza)[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}").unwrap(),
+        cli_pw: re_new(r#"\b(mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|sshpass)\b([^\n|;&]*?[ \t]-p)([ \t]*)([^\s'"]+|'[^'\n]*'|"[^"\n]*")"#).unwrap(),
+        uuid: re_new(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}").unwrap(),
+        ipv4: re_new(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}").unwrap(),
         // partial prefixes: "198.51.100." "198.51.100.x" "198.51.100.*" "198.51.100/24" "198.51.*.*"
-        ipv4_prefix: Regex::new(r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}(?:\.[*xX]){0,2}\.?(?:/[0-9]{1,2})?").unwrap(),
+        ipv4_prefix: re_new(r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}(?:\.[*xX]){0,2}\.?(?:/[0-9]{1,2})?").unwrap(),
         // identifier form: Allow_198_51_100_Net, from_203_0_113_7
-        ipv4_underscore: Regex::new(r"[0-9]{1,3}(?:_[0-9]{1,3}){2,3}").unwrap(),
-        version_ctx: Regex::new(r"(?i)(?:\b(?:version|ver|release|build|kernel|firmware|fw|v|rev|revision|driver|bios)[ \t]*[:=]?[ \t]*|[ \t(][A-Za-z][A-Za-z0-9_.-]{1,30}/)$").unwrap(),
-        ipv6: Regex::new(r"[0-9A-Fa-f]{0,5}(?::[0-9A-Fa-f]{0,5}){2,8}(?:%[A-Za-z0-9_.-]+)?").unwrap(),
-        ipv6_port: Regex::new(r"^(.*[0-9A-Fa-f:]):([0-9]{1,5})$").unwrap(),
-        ipv6_looks_global: Regex::new(r"(?:^|:)[23][0-9A-Fa-f]{3}(?::[0-9A-Fa-f]{0,5}){3,}").unwrap(),
-        mac: Regex::new(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}").unwrap(),
+        ipv4_underscore: re_new(r"[0-9]{1,3}(?:_[0-9]{1,3}){2,3}").unwrap(),
+        version_ctx: re_new(r"(?i)(?:\b(?:version|ver|release|build|kernel|firmware|fw|v|rev|revision|driver|bios)[ \t]*[:=]?[ \t]*|[ \t(][A-Za-z][A-Za-z0-9_.-]{1,30}/)$").unwrap(),
+        ipv6: re_new(r"[0-9A-Fa-f]{0,5}(?::[0-9A-Fa-f]{0,5}){2,8}(?:%[A-Za-z0-9_.-]+)?").unwrap(),
+        ipv6_port: re_new(r"^(.*[0-9A-Fa-f:]):([0-9]{1,5})$").unwrap(),
+        ipv6_looks_global: re_new(r"(?:^|:)[23][0-9A-Fa-f]{3}(?::[0-9A-Fa-f]{0,5}){3,}").unwrap(),
+        mac: re_new(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}").unwrap(),
         // Linux bridge id: 8000.0242ac110002 (priority.mac)
-        bridge_id: Regex::new(r"[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{12}").unwrap(),
-        run: Regex::new(r"[A-Za-z0-9+/_-]+={0,2}").unwrap(),
+        bridge_id: re_new(r"[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{12}").unwrap(),
+        run: re_new(r"[A-Za-z0-9+/_-]{43,}={0,2}").unwrap(), // shorter runs are never redacted
     })
 }
 
@@ -128,6 +134,7 @@ const EXTRA_SPEC: &[ExtraSpec] = &[
     ("cookie_header", r"(?im)^([ \t<>]*(?:set-cookie|cookie)[ \t]*:[ \t]*)([^\r\n]+)", 2, "<x>", "secret", None, None, false),
     ("cookie_quoted", r#"(?i)(["'](?:set-)?cookie["'][ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*')"#, 2, "=", "secret", None, None, false),
     ("chap_secrets", r#"(?m)^([ \t]*"[^"\n]+"[ \t]+(?:\*|"[^"\n]*"|[^\s"]+)[ \t]+)("[^"\n]+")"#, 2, "=", "secret", None, None, false),
+    ("url_key", r"([#?&](?:k|admin_key)=)([A-Za-z0-9_-]{16,})", 2, "<x>", "secret", None, Some(""), false),
     ("hex_in_key_ctx", r"(?i)\b(?:key|token|secret|password|passwd|psk|hmac|apikey)\b[^\n]{0,24}?([0-9a-fA-F]{32,128})", 1, "<x>", "secret", Some(""), Some(""), false),
     ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})", 0, "<email>", "pii", Some(".%+-"), Some(""), true),
     ("cn_mobile", r"(?:\+?86[- ]?)?1[3-9][0-9](?:[- ]?[0-9]{4}){2}", 0, "<phone>", "pii", Some("._+/:-"), Some("._"), true),
@@ -151,7 +158,7 @@ struct Extra {
 fn extras() -> &'static Vec<Extra> {
     static E: OnceLock<Vec<Extra>> = OnceLock::new();
     E.get_or_init(|| EXTRA_SPEC.iter().map(|&(name, p, group, rep, kind, left, right, pii)| Extra {
-        name, re: Regex::new(p).unwrap_or_else(|e| panic!("extra rule {name}: {e}")), group, rep, kind, left, right, pii,
+        name, re: re_new(p).unwrap_or_else(|e| panic!("extra rule {name}: {e}")), group, rep, kind, left, right, pii,
     }).collect())
 }
 
@@ -229,6 +236,30 @@ fn is_in(c: Option<char>, set: &str) -> bool {
 }
 
 /// Replace each match with f(caps, text); None keeps the original.
+/// Like `sub`, in place: the string is rebuilt only when a replacement happens, so a pass that
+/// finds nothing costs one scan and no copy.
+fn sub_in<F: FnMut(&Captures, &str) -> Option<String>>(re: &Regex, t: &mut String, mut f: F) {
+    let mut out = String::new();
+    let mut last = 0;
+    for caps in re.captures_iter(t) {
+        let m = caps.get(0).unwrap();
+        if let Some(rep) = f(&caps, t) {
+            if out.capacity() == 0 {
+                out.reserve(t.len());
+            }
+            out.push_str(&t[last..m.start()]);
+            out.push_str(&rep);
+            last = m.end();
+        }
+    }
+    if out.capacity() == 0 {
+        return;
+    }
+    out.push_str(&t[last..]);
+    *t = out;
+}
+
+#[allow(dead_code)]
 fn sub<F: FnMut(&Captures, &str) -> Option<String>>(re: &Regex, text: &str, mut f: F) -> String {
     let mut out = String::new();
     let mut last = 0;
@@ -347,7 +378,7 @@ pub fn for_settings(settings: &crate::config::Settings, enabled: bool) -> Redact
 #[allow(dead_code)]
 pub fn mask_ingress_hosts(line: &str) -> String {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(\\?"hostname\\?"\s*:\s*\\?")[^"\\]+"#).unwrap())
+    RE.get_or_init(|| re_new(r#"(\\?"hostname\\?"\s*:\s*\\?")[^"\\]+"#).unwrap())
         .replace_all(line, "${1}<host>").into_owned()
 }
 
@@ -405,7 +436,7 @@ impl Redactor {
         suffixes.sort_by(|a, b| b.len().cmp(&a.len()));
         let domain = (!suffixes.is_empty()).then(|| {
             let alts: Vec<String> = suffixes.iter().map(|s| regex::escape(s)).collect();
-            Regex::new(&format!(r"(?i)(?:[A-Za-z0-9-]+\.)*(?:{})", alts.join("|"))).unwrap()
+            re_new(&format!(r"(?i)(?:[A-Za-z0-9-]+\.)*(?:{})", alts.join("|"))).unwrap()
         });
         Self { enabled, domain, secrets: Vec::new(), pii: true, secret_files: Vec::new(), file_secrets: Default::default() }
     }
@@ -455,7 +486,7 @@ impl Redactor {
             if e.pii && !self.pii {
                 continue;
             }
-            t = sub(&e.re, &t, |m, s| {
+            sub_in(&e.re, &mut t, |m, s| {
                 let mg = m.get(e.group)?;
                 let v = mg.as_str();
                 if v.is_empty() || is_placeholder(v) {
@@ -480,7 +511,8 @@ impl Redactor {
             return text.to_string();
         }
         let r = rx();
-        let mut t = sub(&r.pem, text, |_, _| { c.hit("key"); Some("<key>".into()) });
+        let mut t = text.to_string();
+        sub_in(&r.pem, &mut t, |_, _| { c.hit("key"); Some("<key>".into()) });
         let dynamic = self.current_file_secrets();
         for sec in self.secrets.iter().chain(dynamic.iter()) {
             let n = t.matches(sec.as_str()).count();
@@ -491,7 +523,7 @@ impl Redactor {
         }
         t = self.extra(t, c);
 
-        t = sub(&r.kv, &t, |m, s| {
+        sub_in(&r.kv, &mut t, |m, s| {
             let (prefix, value) = (m.get(1).unwrap().as_str(), m.get(4).unwrap().as_str());
             let name = m.get(2).unwrap().as_str().to_lowercase();
             if !prefix.is_empty() && !prefix.ends_with(['_', '.', '-']) && NEED_SEP.contains(&name.as_str()) {
@@ -507,7 +539,7 @@ impl Redactor {
             c.hit("secret");
             Some(format!("{}{}{}{}", prefix, &m[2], &m[3], mask_value(value)))
         });
-        t = sub(&r.uci, &t, |m, _| {
+        sub_in(&r.uci, &mut t, |m, _| {
             let value = m.get(5).unwrap().as_str();
             if is_placeholder(value) || value == "''" || value == "\"\"" {
                 return None;
@@ -515,14 +547,14 @@ impl Redactor {
             c.hit("secret");
             Some(format!("{}{}{}{}{}", &m[1], &m[2], &m[3], &m[4], mask_value(value)))
         });
-        t = sub(&r.bearer, &t, |m, _| {
+        sub_in(&r.bearer, &mut t, |m, _| {
             if is_placeholder(&m[3]) {
                 return None;
             }
             c.hit("secret");
             Some(format!("{}{}<x>", &m[1], &m[2]))
         });
-        t = sub(&r.jwt, &t, |m, s| {
+        sub_in(&r.jwt, &mut t, |m, s| {
             let b = before(s, m.get(0).unwrap().start());
             if is_word(b) || is_in(b, "-") {
                 return None;
@@ -530,7 +562,7 @@ impl Redactor {
             c.hit("token");
             Some("<token>".into())
         });
-        t = sub(&r.vendor, &t, |m, s| {
+        sub_in(&r.vendor, &mut t, |m, s| {
             let b = before(s, m.get(0).unwrap().start());
             if is_word(b) || is_in(b, "-") {
                 return None;
@@ -538,7 +570,7 @@ impl Redactor {
             c.hit("token");
             Some("<token>".into())
         });
-        t = sub(&r.cli_pw, &t, |m, _s| {
+        sub_in(&r.cli_pw, &mut t, |m, _s| {
             if is_placeholder(&m[4]) {
                 return None;
             }
@@ -546,7 +578,7 @@ impl Redactor {
             Some(format!("{}{}{}<x>", &m[1], &m[2], &m[3]))
         });
         if let Some(d) = &self.domain {
-            t = sub(d, &t, |m, s| {
+            sub_in(d, &mut t, |m, s| {
                 let m0 = m.get(0).unwrap();
                 let (b, a) = (before(s, m0.start()), after(s, m0.end()));
                 if is_alnum(b) || is_in(b, ".-_") || is_word(a) || is_in(a, "-") {
@@ -559,7 +591,7 @@ impl Redactor {
                 Some("<domain>".into())
             });
         }
-        t = sub(&r.uuid, &t, |m, s| {
+        sub_in(&r.uuid, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let (b, a) = (before(s, m0.start()), after(s, m0.end()));
             if is_word(b) || is_in(b, "-") || is_word(a) || is_in(a, "-") {
@@ -568,7 +600,7 @@ impl Redactor {
             c.hit("uuid");
             Some("<uuid>".into())
         });
-        t = sub(&r.ipv4, &t, |m, s| {
+        sub_in(&r.ipv4, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let b = before(s, m0.start());
             // a glued CLI flag like -r1.2.3.4:4096 (udp2raw/speederv2) still counts as an address
@@ -613,7 +645,7 @@ impl Redactor {
                 None
             }
         });
-        t = sub(&r.ipv4_prefix, &t, |m, s| {
+        sub_in(&r.ipv4_prefix, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let whole = m0.as_str();
             let b = before(s, m0.start());
@@ -659,7 +691,7 @@ impl Redactor {
             c.hit("ip");
             Some(format!("<ip>{}", &whole[num_len..]))
         });
-        t = sub(&r.ipv4_underscore, &t, |m, s| {
+        sub_in(&r.ipv4_underscore, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let (b, a) = (before(s, m0.start()), after(s, m0.end()));
             if is_alnum(b) || is_alnum(a) {
@@ -684,7 +716,7 @@ impl Redactor {
             c.hit("ip");
             Some("<ip>".into())
         });
-        t = sub(&r.ipv6, &t, |m, s| {
+        sub_in(&r.ipv6, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let cand = m0.as_str();
             if is_word(after(s, m0.end())) {
@@ -730,7 +762,7 @@ impl Redactor {
             }
             None
         });
-        t = sub(&r.mac, &t, |m, s| {
+        sub_in(&r.mac, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let (b, a) = (before(s, m0.start()), after(s, m0.end()));
             let label = b == Some(':') && label_colon(s, m0.start());
@@ -744,7 +776,7 @@ impl Redactor {
             c.hit("mac");
             Some(mac_tag(&hex))
         });
-        t = sub(&r.bridge_id, &t, |m, s| {
+        sub_in(&r.bridge_id, &mut t, |m, s| {
             let m0 = m.get(0).unwrap();
             let (b, a) = (before(s, m0.start()), after(s, m0.end()));
             if is_word(b) || is_in(b, ":-.") || is_word(a) || is_in(a, ":-.") {
@@ -757,7 +789,7 @@ impl Redactor {
             c.hit("mac");
             Some(format!("{}{}", &m0.as_str()[..5], mac_tag(&tail)))
         });
-        t = sub(&r.run, &t, |m, _| {
+        sub_in(&r.run, &mut t, |m, _| {
             let s = m.get(0).unwrap().as_str();
             if s.len() == 44 && s.ends_with('=') && !s[..43].contains('=')
                 && s[..43].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
@@ -1029,5 +1061,34 @@ mod tests {
         let out = r.text("new fedcba9876543210fedcba9876543210fedcba98", &mut c);
         assert!(!out.contains("fedcba9876543210fedcba9876543210fedcba98"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bench_passes {
+    use super::*;
+    /// SG_BENCH_FILE=/tmp/big.log cargo test --release bench_passes -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_passes() {
+        let Ok(p) = std::env::var("SG_BENCH_FILE") else { return };
+        let text = std::fs::read_to_string(p).unwrap();
+        let r = rx();
+        let t = |name: &str, re: &Regex| {
+            let t0 = std::time::Instant::now();
+            let n = re.captures_iter(&text).count();
+            eprintln!("{name:18} {n:8} matches {:8.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        };
+        for (n, re) in [("pem", &r.pem), ("kv", &r.kv), ("uci", &r.uci), ("bearer", &r.bearer), ("jwt", &r.jwt), ("vendor", &r.vendor),
+                        ("cli_pw", &r.cli_pw), ("uuid", &r.uuid), ("ipv4", &r.ipv4), ("ipv4_prefix", &r.ipv4_prefix),
+                        ("ipv4_us", &r.ipv4_underscore), ("ipv6", &r.ipv6), ("mac", &r.mac), ("bridge", &r.bridge_id), ("run", &r.run)] {
+            t(n, re);
+        }
+        for e in extras() { t(e.name, &e.re); }
+        let red = Redactor::new(true, &["example.org".to_string()]);
+        let t0 = std::time::Instant::now();
+        let mut c = Counts::default();
+        let out = red.text(&text, &mut c);
+        eprintln!("TOTAL text()        {:8.1} ms ({} -> {} bytes)", t0.elapsed().as_secs_f64() * 1e3, text.len(), out.len());
     }
 }

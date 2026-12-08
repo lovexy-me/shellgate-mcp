@@ -209,3 +209,28 @@ adb shell input keyevent 3
 sleep 3
 curl -sf http://127.0.0.1:18790/health; echo
 echo ALL OK
+
+# ---- benchmark (perf-* branches only): this build, then the v0.4.2 release APK on the same emulator ----
+if [[ "${GITHUB_REF_NAME:-}" == perf-* ]]; then
+  set +x
+  bench_app() {  # $1 = label
+    adb shell run-as $P sh -c "'grep -q ^max_output_bytes= files/shellgate.env || echo max_output_bytes=4000000 >> files/shellgate.env'"
+    local k; k=$(adb shell run-as $P cat files/logs/admin.key | tr -d '\r')
+    curl -sf -X POST -H "x-admin-key: $k" http://127.0.0.1:18791/api/restart >/dev/null; sleep 5
+    for i in $(seq 1 20); do curl -sf http://127.0.0.1:18790/health >/dev/null && break; sleep 1; done
+    adb shell run-as $P cat files/shellgate.env | tr -d '\r' | sed -n 's/^\(SHELLGATE_\)\{0,1\}[Tt][Oo][Kk][Ee][Nn]=//p' | tail -1 \
+      | python3 bench/bench.py --adb $P --port 18790 --idle 30 --n 100 --json "bench-android-$1.json" > /dev/null
+    echo "bench $1: $(cat bench-android-$1.json)"
+  }
+  bench_app new
+  APKSIZE_NEW=$(stat -c %s dist/shellgate-android-*.apk); echo "apk new bytes: $APKSIZE_NEW"
+  curl -fsSL -o /tmp/base.apk https://github.com/lovexy-me/shellgate-mcp/releases/download/v0.4.2/shellgate-android-0.4.2.apk
+  echo "apk base bytes: $(stat -c %s /tmp/base.apk)"
+  adb uninstall $P >/dev/null
+  adb install /tmp/base.apk >/dev/null
+  adb shell pm grant $P android.permission.POST_NOTIFICATIONS || true
+  adb shell am start -n $P/.MainActivity >/dev/null
+  for i in $(seq 1 30); do adb shell run-as $P test -s files/logs/admin.key && break; sleep 1; done
+  sleep 3
+  bench_app base
+fi

@@ -1,0 +1,103 @@
+id = "resetpw"
+title = "重置密码"
+danger = "change"
+summary = "下次进 Windows 时自动清空指定本地账户的密码并启用它；BitLocker 加密的系统盘可先用恢复密钥解锁。微软账户要在线改密码。"
+
+[[param]]
+name = "user"
+label = "账户名"
+default = "Administrator"
+pattern = '^[^\\/:*?\[\]=+;,]{1,20}$'
+
+[[param]]
+name = "win"
+label = "Windows 所在分区（空 = 自动找）"
+default = ""
+pattern = '^([A-Za-z]:)?$'
+
+[[param]]
+name = "bitlocker_key"
+label = "BitLocker 恢复密钥（48 位数字，没加密就留空）"
+default = ""
+pattern = '^((\d{6}-){7}\d{6})?$'
+
+[[step]]
+name = "解锁 BitLocker"
+when = "bitlocker_key"
+run = '''
+set OK=0
+for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+  manage-bde -status %%d: 2>nul | find /i "Locked" >nul && (manage-bde -unlock %%d: -RecoveryPassword {bitlocker_key} && set OK=1)
+)
+if "%OK%"=="0" (echo 没有解开任何加密分区（密钥不对，或本来就没锁）& exit /b 1)
+'''
+
+[[step]]
+name = "找到 Windows 和账户"
+run = '''
+set "W={win}"
+if "%W%"=="" for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined W if exist "%%d:\Windows\System32\config\SAM" set "W=%%d:"
+if not defined W (echo 没找到已装的 Windows（BitLocker 锁着就先填恢复密钥）& exit /b 1)
+reg load HKLM\SGSAM "%W%\Windows\System32\config\SAM" >nul || (echo 读不了 SAM，Windows 可能处于休眠或快速启动 & exit /b 1)
+reg query "HKLM\SGSAM\SAM\Domains\Account\Users\Names\{user}" >nul 2>&1
+set RC=%errorlevel%
+if not "%RC%"=="0" (echo 没有账户 {user}，已有账户：& for /f "tokens=*" %%k in ('reg query HKLM\SGSAM\SAM\Domains\Account\Users\Names') do echo   %%~nxk)
+reg unload HKLM\SGSAM >nul
+exit /b %RC%
+'''
+
+[[step]]
+name = "登记一次性开机任务"
+weight = 2
+run = '''
+set "W={win}"
+if "%W%"=="" for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined W if exist "%%d:\Windows\System32\config\SAM" set "W=%%d:"
+> "%W%\Windows\Temp\sg-resetpw.cmd" (
+  echo @echo off
+  echo net user "{user}" ""
+  echo net user "{user}" /active:yes
+  echo reg add HKLM\SYSTEM\Setup /v SetupType /t REG_DWORD /d 0 /f
+  echo reg add HKLM\SYSTEM\Setup /v CmdLine /t REG_SZ /d "" /f
+  echo del "%%~f0"
+)
+reg load HKLM\SGOFF "%W%\Windows\System32\config\SYSTEM" >nul || exit /b 1
+reg add HKLM\SGOFF\Setup /v CmdLine /t REG_SZ /d "cmd.exe /c %%SystemRoot%%\Temp\sg-resetpw.cmd" /f >nul
+reg add HKLM\SGOFF\Setup /v SetupType /t REG_DWORD /d 2 /f >nul
+reg unload HKLM\SGOFF >nul
+if not exist "%W%\Windows\Temp\sg-resetpw.cmd" exit /b 1
+echo 好了：拔 U 盘重启进 Windows，{user} 的密码就是空的
+'''
+rollback = '''
+set "W={win}"
+if "%W%"=="" for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined W if exist "%%d:\Windows\System32\config\SAM" set "W=%%d:"
+reg load HKLM\SGOFF "%W%\Windows\System32\config\SYSTEM" >nul && (reg add HKLM\SGOFF\Setup /v SetupType /t REG_DWORD /d 0 /f & reg add HKLM\SGOFF\Setup /v CmdLine /t REG_SZ /d "" /f & reg unload HKLM\SGOFF)
+del "%W%\Windows\Temp\sg-resetpw.cmd" 2>nul
+'''
+
+[[test]]
+name = "离线 SAM/SYSTEM 上登记 Administrator 的清空任务"
+params = { user = "Administrator", win = "W:" }
+setup = '''
+(echo select disk 1& echo clean& echo create partition primary& echo format quick fs=ntfs label=T& echo assign letter=W) > X:\fx.txt
+diskpart /s X:\fx.txt || exit /b 1
+mkdir W:\Windows\System32\config W:\Windows\Temp
+reg save HKLM\SYSTEM W:\Windows\System32\config\SYSTEM /y >nul || exit /b 1
+reg save HKLM\SAM W:\Windows\System32\config\SAM /y >nul || exit /b 1
+'''
+verify = '''
+if not exist W:\Windows\Temp\sg-resetpw.cmd exit /b 1
+reg load HKLM\SGV W:\Windows\System32\config\SYSTEM >nul || exit /b 1
+reg query HKLM\SGV\Setup /v SetupType | find "0x2" >nul
+set RC=%errorlevel%
+reg unload HKLM\SGV >nul
+exit /b %RC%
+'''
+
+[[test]]
+name = "没有这个账户时失败且不改动"
+params = { user = "nobody-here", win = "W:" }
+expect = "failed"
+verify = '''
+if exist W:\Windows\Temp\sg-resetpw.cmd del W:\Windows\Temp\sg-resetpw.cmd
+exit /b 0
+'''

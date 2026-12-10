@@ -365,7 +365,7 @@ pub fn for_settings(settings: &crate::config::Settings, enabled: bool) -> Redact
         }
     }
     Redactor::new(enabled, &domains)
-        .with_secrets(&[settings.token.clone(), settings.tunnel_token.clone()])
+        .with_secrets(&[settings.token.clone(), settings.tunnel_token.clone(), settings.wifi_psk.clone()])
         .with_secret_files(if settings.state_dir.trim().is_empty() { vec![] } else {
             let d = std::path::Path::new(&settings.state_dir);
             vec![d.join("admin.key"), d.join("a11y.json")]
@@ -442,7 +442,7 @@ impl Redactor {
     }
 
     pub fn with_secrets(mut self, secrets: &[String]) -> Self {
-        let mut v: Vec<String> = secrets.iter().filter(|x| x.len() >= 12).cloned().collect();
+        let mut v: Vec<String> = secrets.iter().filter(|x| x.len() >= 8).cloned().collect();
         v.sort();
         v.dedup();
         v.sort_by(|a, b| b.len().cmp(&a.len()));

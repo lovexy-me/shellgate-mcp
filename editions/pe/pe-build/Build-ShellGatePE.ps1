@@ -353,6 +353,10 @@ try {
     New-Item -ItemType Directory -Force -Path $sgDir | Out-Null
     Copy-Item $ShellGate (Join-Path $sgDir 'shellgate.exe') -Force
     Say "ShellGate: $ShellGate -> X:\Program Files\ShellGate\shellgate.exe（镜像内没有任何令牌）"
+    # winpeshl.ini starts %SYSTEMROOT%\System32\shellgate.exe --pe: a hard link, no second copy in the image
+    $hl = Join-Path $Mount 'Windows\System32\shellgate.exe'
+    if (Test-Path $hl) { Remove-Item $hl -Force }
+    New-Item -ItemType HardLink -Path $hl -Target (Join-Path $sgDir 'shellgate.exe') | Out-Null
 
     # --- drivers
     $drvDirs = if ($Skip -contains 'drivers') { @() } else { @($DrvStage) + @($Drivers | Where-Object { $_ -and (Test-Path $_) }) }
@@ -366,9 +370,14 @@ try {
     # --- scratch space, startup scripts
     & $Dism /Image:$Mount /Set-ScratchSpace:$ScratchMB | Out-Null
     Say "scratch space = ${ScratchMB}MB"
-    foreach ($f in 'startnet.cmd', 'shellgate-pe.cmd', 'menu.cmd') {
+    # AI-PE: winpeshl.ini starts `shellgate.exe --pe` instead of a console (boot + server + the panel, one window)
+    foreach ($f in 'startnet.cmd', 'shellgate-pe.cmd', 'menu.cmd', 'winpeshl.ini') {
         Copy-Item (Join-Path $PSScriptRoot "files\$f") (Join-Path $Mount "Windows\System32\$f") -Force
     }
+    # random ISO volume label; `shellgate --find-stick` looks for the ISO with this label to find the boot stick
+    $script:BuildId = 'SGPE_' + ([guid]::NewGuid().ToString('N').Substring(0, 8).ToUpper())
+    Set-Content (Join-Path $Mount 'Windows\System32\sgpe-id.txt') $script:BuildId -Encoding ascii
+    Say "build id (ISO label) = $script:BuildId"
     $pe = Join-Path $Mount 'Program Files\ShellGatePE'
     New-Item -ItemType Directory -Force -Path $pe | Out-Null
     Copy-Item (Join-Path $PSScriptRoot 'files\menu.hta') (Join-Path $pe 'menu.hta') -Force
@@ -429,12 +438,16 @@ if (-not $NoIso) {
     if (-not $etfs -or -not $efisys) { Die "etfsboot.com / efisys.bin not found in: $($dirs -join '; ')" }
     if (Test-Path $iso) { Remove-Item $iso -Force }
     # BIOS + UEFI dual boot
-    $log = & $adk.Oscdimg -m -o -u2 -udfver102 "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" "$Media\media" $iso 2>&1
+    $log = & $adk.Oscdimg -m -o -u2 -udfver102 "-l$script:BuildId" "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" "$Media\media" $iso 2>&1
     if ($LASTEXITCODE -ne 0) {
         $log | Select-Object -Last 25 | ForEach-Object { Write-Host "  oscdimg: $_" }
         Die "oscdimg exit $LASTEXITCODE"
     }
     Say "ISO: $iso ($([math]::Round((Get-Item $iso).Length/1MB,1)) MB)"
+    $fs = [IO.File]::OpenRead($iso); $b = New-Object byte[] 72; [void]$fs.Seek(32768, 'Begin'); [void]$fs.Read($b, 0, 72); $fs.Close()
+    $vid = [Text.Encoding]::ASCII.GetString($b, 40, 32).Trim()
+    Say "ISO 9660 volume id: '$vid'" $(if ($vid -eq $script:BuildId) { 'Green' } else { 'Yellow' })
+    Set-Content "$Out\build-id.txt" $script:BuildId -Encoding ascii
     (Get-FileHash $iso -Algorithm SHA256).Hash | Set-Content "$iso.sha256"
 }
 (Get-FileHash $wim -Algorithm SHA256).Hash | Set-Content "$wim.sha256"

@@ -10,6 +10,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio = { version = "1", features = ["rt", "net", "process", "io-util", "time", "sync", "macros", "fs", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+futures-util = { version = "0.3", default-features = false }   # SSE event stream (already in the tree via axum)
+toml = { version = "0.8", default-features = false, features = ["parse"] }   # declarative playbooks
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl", "perf-literal", "perf-dfa", "perf-onepass", "perf-backtrack", "perf-inline", "perf-cache"] }
 shlex = "1"
 getrandom = "0.2"
@@ -28,7 +30,7 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa"]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Environment", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Environment", "Win32_UI_Shell", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Services"] }
 # UI Automation (COM) for the desktop tools
 windows = { version = "0.62", optional = true, features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_Foundation", "Win32_System_Variant", "Win32_System_Ole"] }
 

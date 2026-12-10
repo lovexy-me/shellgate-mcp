@@ -125,6 +125,11 @@ pub struct Settings {
     pub admin_port: u16,
     /// Public https base URL of this server (set by the Cloudflare wizard), e.g. https://pc.example.com
     pub public_url: String,
+    /// Windows / WinPE: keep the machine online (DHCP renew, Wi-Fi below). Default on.
+    pub autonet: bool,
+    /// Wi-Fi network to join when no other uplink works; `wifi_psk` empty = open network.
+    pub wifi_ssid: String,
+    pub wifi_psk: String,
 }
 
 impl Settings {
@@ -140,6 +145,7 @@ impl Settings {
             redact: true, redact_domains: vec![], redact_pii: true, sudo_allow: vec![], net: NetMode::Local, tunnel_token: String::new(), tunnel_protocol: String::new(),
             cloudflared: String::new(), mdns: false, mdns_name: "ventoy-rescue".into(), ventoy_root: String::new(),
             state_dir: String::new(), pe_network: true, desktop: false, admin_port: 0, public_url: String::new(),
+            autonet: false, wifi_ssid: String::new(), wifi_psk: String::new(),
         }
     }
 }
@@ -490,6 +496,9 @@ pub fn load(env_file: Option<String>) -> Result<Settings, String> {
         desktop: truthy(&get("SHELLGATE_DESKTOP", "0")),
         admin_port: num("SHELLGATE_ADMIN_PORT", default_admin_port()),
         public_url: get("SHELLGATE_PUBLIC_URL", "").trim_end_matches('/').to_string(),
+        autonet: truthy(&get("SHELLGATE_AUTONET", "1")),
+        wifi_ssid: get("SHELLGATE_WIFI_SSID", "").trim().to_string(),
+        wifi_psk: get("SHELLGATE_WIFI_PSK", ""),
     })
 }
 
@@ -556,6 +565,13 @@ token={token}
 # WinPE, net=lan|tunnel: bring the network up (wpeutil InitializeNetwork) and, for lan, turn the
 # WinPE firewall off (wpeutil DisableFirewall). Set pe_network=0 to leave both alone.
 #pe_network=1
+
+# Windows / WinPE: stay online by itself (DHCP renew on cable / phone USB tethering, then Wi-Fi).
+# Wi-Fi: one network here, or exported profiles (netsh wlan export profile key=clear) in wifi\\*.xml
+# next to this file. The key never leaves this file except into netsh for the moment of import.
+#autonet=1
+#wifi_ssid=
+#wifi_psk=
 
 # Windows only: desktop tools (screenshots, UI Automation control tree, mouse and keyboard).
 # Off by default; every action is written to the audit log; risky key combos need a confirm code.

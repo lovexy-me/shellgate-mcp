@@ -1,3 +1,6 @@
+// AI-PE: the PE build is a Windows-subsystem program (no console window); CLI output goes to the
+// parent console when there is one (see attach_console).
+#![cfg_attr(all(windows, feature = "edition-pe", not(test)), windows_subsystem = "windows")]
 //! ShellGate MCP server for OpenWrt / embedded Linux / Windows (Ventoy rescue stick).
 //!
 //! Implements the MCP Streamable HTTP transport in stateless JSON-response mode:
@@ -25,7 +28,13 @@ mod exec;
 #[cfg(feature = "net-tools")]
 mod lan;
 mod net;
+mod netup;
 mod platform;
+#[cfg(windows)]
+mod svc_win;
+#[cfg(windows)]
+mod panel_win;
+mod playbook;
 mod policy;
 mod redact;
 #[cfg(feature = "ssh-jump")]
@@ -53,6 +62,67 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Portable and Android builds create their own config on first start (with a fresh token).
 pub const SELF_CONFIG: bool = cfg!(any(feature = "edition-portable", feature = "edition-android", target_os = "android"));
+
+/// Show the Win32 panel in this process (--pe, --panel).
+/// Started by the Windows service manager (--service).
+static SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SERVICE_SETTINGS: std::sync::OnceLock<config::Settings> = std::sync::OnceLock::new();
+static PANEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// GUI-subsystem build started from cmd: write CLI output to that console.
+fn attach_console() {
+    #[cfg(all(windows, feature = "edition-pe"))]
+    unsafe {
+        use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE};
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        if h.is_null() || h as isize == -1 { AttachConsole(ATTACH_PARENT_PROCESS); }
+    }
+}
+
+/// AI-PE boot (`--pe`, started by winpeshl.ini): hardware + network (wpeinit), the stick's drivers,
+/// plugins and resolution (shellgate-pe.cmd noserver, hidden), then the config on the boot stick.
+/// Runs once per boot (X:\sg-booted), so a restart of ShellGate skips it.
+fn pe_boot() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let marker = std::path::Path::new("X:\\sg-booted");
+        if !marker.exists() {
+            events::set_state("boot", json!({"step": "初始化硬件和网络（wpeinit）"}));
+            let _ = std::process::Command::new("wpeinit").creation_flags(0x0800_0000).status();
+            events::set_state("boot", json!({"step": "加载 U 盘驱动、插件"}));
+            let _ = std::process::Command::new("cmd").args(["/d", "/c", "X:\\Windows\\System32\\shellgate-pe.cmd", "noserver"]).creation_flags(0x0800_0000).status();
+            let _ = std::fs::write(marker, b"1");
+            events::set_state("boot", json!({"step": "完成"}));
+        }
+        let pedir = "X:\\Program Files\\ShellGatePE";
+        let add: Vec<String> = ["bin", "7zip-full", "7zip", "wimlib", "smartmontools", "cloudflared", "aria2", "dufs", "testdisk", "notepadpp", "explorerpp"].iter().map(|d| format!("{pedir}\\{d}")).collect();
+        std::env::set_var("PATH", format!("{};{}", std::env::var("PATH").unwrap_or_default(), add.join(";")));
+    }
+    #[cfg(feature = "ventoy")]
+    if let Some((r, how)) = ventoy::boot_stick() {
+        events::ev(format!("boot stick {r} ({how})"));
+        return Some(std::path::Path::new(&r).join("shellgate").join("shellgate.env").to_string_lossy().to_string());
+    }
+    None
+}
+
+/// No stick config: still run the network manager, the playbooks and the panel, without the server.
+fn panel_only() -> ! {
+    let tmp = std::env::temp_dir().join("sg-noconfig.env");
+    let _ = std::fs::write(&tmp, format!("token={}\nnet=local\n", new_token()));
+    let mut s = config::load(Some(tmp.to_string_lossy().to_string())).expect("default settings");
+    s.token.clear();
+    let _ = std::fs::remove_file(&tmp);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async move {
+        #[cfg(windows)]
+        panel_win::start(s.clone(), tokio::runtime::Handle::current());
+        tokio::spawn(netup::autonet(s));
+        std::future::pending::<()>().await;
+    });
+    std::process::exit(0)
+}
 
 static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static RESTART_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -83,6 +153,12 @@ fn reexec() -> ! {
     }
     #[cfg(windows)]
     {
+        if std::env::var_os("SG_KEEPER").is_some() {
+            std::process::exit(0); // the --pe keeper starts the fresh copy
+        }
+        if SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
+            std::process::exit(1); // the service manager restarts us (sc failure ... restart)
+        }
         let mut c = std::process::Command::new(&exe);
         c.args(&args);
         match c.spawn() {
@@ -253,6 +329,7 @@ fn init_config(path: &str) -> Result<(), String> {
 }
 
 fn main() {
+    attach_console();
     let mut env_file: Option<String> = None;
     let mut agent_args: Option<Vec<String>> = None;
     let mut args = std::env::args().skip(1);
@@ -279,6 +356,35 @@ fn main() {
                 #[cfg(not(all(windows, feature = "desktop")))]
                 { eprintln!("--display {spec}: Windows desktop build only"); std::process::exit(1) }
             }
+            // AI-PE helper: print the boot stick's root (the drive holding the ISO we booted from)
+            "--find-stick" => {
+                #[cfg(feature = "ventoy")]
+                match ventoy::boot_stick() {
+                    Some((r, how)) => { println!("{}", r.trim_end_matches(['\\', '/'])); eprintln!("stick: {r} ({how})"); return; }
+                    None => { eprintln!("no drive with shellgate\\shellgate.env"); std::process::exit(1) }
+                }
+                #[cfg(not(feature = "ventoy"))]
+                std::process::exit(1)
+            }
+            // winpeshl.ini starts `--pe`: boot once, then keep a `--pe-child` (server + panel) running;
+            // winpeshl reboots the machine when its program ends, so this keeper never does
+            "--pe" => {
+                let f = pe_boot();
+                let exe = std::env::current_exe().expect("current_exe");
+                loop {
+                    let mut c = std::process::Command::new(&exe);
+                    c.arg("--pe-child").env("SG_KEEPER", "1");
+                    if let Some(f) = f.as_ref().filter(|f| std::path::Path::new(f).is_file()) { c.args(["--env-file", f]); }
+                    let ok = c.status().map(|st| st.success()).unwrap_or(false);
+                    std::thread::sleep(std::time::Duration::from_secs(if ok { 0 } else { 3 }));
+                }
+            }
+            "--pe-child" => {
+                PANEL.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !std::env::args().any(|a| a == "--env-file") && env_file.is_none() { panel_only() }
+            }
+            "--panel" => PANEL.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--service" => SERVICE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--init-config" => {
                 let Some(p) = args.next() else { usage() };
                 if let Err(e) = init_config(&p) { eprintln!("{e}"); std::process::exit(2) }
@@ -302,6 +408,10 @@ fn main() {
     }
     let settings = match config::load(env_file) {
         Ok(s) => s,
+        Err(e) if PANEL.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("SG_KEEPER").is_some() => {
+            events::ev(format!("config not usable, panel without server: {e}"));
+            panel_only()
+        }
         Err(e) => {
             eprintln!("{e}");
             platform::pause_if_double_clicked();
@@ -312,6 +422,16 @@ fn main() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
         rt.block_on(run_agent(settings, v));
         return;
+    }
+    #[cfg(windows)]
+    if SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = SERVICE_SETTINGS.set(settings.clone());
+        fn svc_run() {
+            let s = SERVICE_SETTINGS.get().cloned().expect("settings");
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            rt.block_on(serve(s, false));
+        }
+        if svc_win::dispatch(svc_run) { return; }
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(serve(settings, open_admin));
@@ -381,6 +501,10 @@ async fn reject_tunneled(
 #[allow(unused_variables)]
 async fn serve(settings: config::Settings, open_admin: bool) {
     events::mark_started();
+    #[cfg(windows)]
+    if PANEL.load(std::sync::atomic::Ordering::Relaxed) {
+        panel_win::start(settings.clone(), tokio::runtime::Handle::current());
+    }
     let addr: SocketAddr = match format!("{}:{}", settings.host, settings.port).parse() {
         Ok(a) => a,
         Err(e) => { eprintln!("bad listen address: {e}"); platform::pause_if_double_clicked(); std::process::exit(2) }
@@ -436,6 +560,8 @@ async fn serve(settings: config::Settings, open_admin: bool) {
         eprintln!("running in Windows PE (pe_network={})", if net_settings.pe_network { "on" } else { "off" });
         tokio::spawn(net::winpe_network(net_settings.clone()));
     }
+    #[cfg(any(feature = "edition-pe", feature = "edition-portable"))]
+    tokio::spawn(netup::autonet(net_settings.clone()));
     if net.listens_lan() {
         {
             let port = net_settings.port;

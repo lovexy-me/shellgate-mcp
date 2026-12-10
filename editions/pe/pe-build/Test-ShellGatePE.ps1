@@ -45,7 +45,8 @@ try {
     $sg = Join-Path $mnt 'Program Files\ShellGate\shellgate.exe'
     Check (Test-Path $sg) "ShellGate at X:\Program Files\ShellGate\shellgate.exe"
     Check (-not (Get-ChildItem $mnt -Recurse -Filter shellgate.env -EA SilentlyContinue)) "no shellgate.env (token) inside the image"
-    foreach ($f in 'startnet.cmd', 'shellgate-pe.cmd', 'menu.cmd') { Check (Test-Path (Join-Path $mnt "Windows\System32\$f")) "startup script $f" }
+    foreach ($f in 'startnet.cmd', 'shellgate-pe.cmd', 'menu.cmd', 'winpeshl.ini', 'shellgate.exe', 'sgpe-id.txt') { Check (Test-Path (Join-Path $mnt "Windows\System32\$f")) "startup file $f" }
+    Check ((Get-Content (Join-Path $mnt 'Windows\System32\winpeshl.ini') -Raw) -match 'shellgate\.exe, --pe') "winpeshl.ini starts shellgate --pe (no console)"
     $pe = Join-Path $mnt 'Program Files\ShellGatePE'
     $tools = @{ '7-Zip' = '7zip\7za.exe'; 'wimlib-imagex' = 'wimlib\wimlib-imagex.exe'; 'TestDisk' = 'testdisk\testdisk_win.exe';
                 'PhotoRec' = 'testdisk\photorec_win.exe'; 'Explorer++' = 'explorerpp\Explorer++.exe'; 'Notepad++' = 'notepadpp\notepad++.exe';

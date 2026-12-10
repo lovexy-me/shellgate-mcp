@@ -1,0 +1,72 @@
+id = "fixboot"
+title = "修复引导"
+danger = "change"
+summary = "给已装的 Windows 重建启动文件：UEFI 写到 EFI 系统分区，BIOS 写 MBR 和引导扇区。"
+
+[[param]]
+name = "win"
+label = "Windows 所在分区（空 = 自动找）"
+default = ""
+pattern = '^([A-Za-z]:)?$'
+
+[[precheck]]
+name = "找到已装的 Windows"
+run = '''
+set "W={win}"
+if "%W%"=="" for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined W if exist "%%d:\Windows\System32\config\SYSTEM" set "W=%%d:"
+if not defined W (echo 没找到已装的 Windows & exit /b 1)
+if not exist "%W%\Windows\Boot\" (echo %W% 不像 Windows 分区 & exit /b 1)
+echo Windows 在 %W%，启动方式 {firmware}
+'''
+
+[[step]]
+name = "写启动文件"
+weight = 3
+run = '''
+set "W={win}"
+if "%W%"=="" for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined W if exist "%%d:\Windows\System32\config\SYSTEM" set "W=%%d:"
+if /i "{firmware}"=="uefi" goto uefi
+bootsect /nt60 %W% /force /mbr
+bcdboot %W%\Windows /s %W% /f BIOS /l zh-cn
+exit /b %errorlevel%
+:uefi
+mountvol S: /S
+if not exist S:\ (echo 找不到 EFI 系统分区 & exit /b 1)
+bcdboot %W%\Windows /s S: /f UEFI /l zh-cn
+set RC=%errorlevel%
+mountvol S: /D
+exit /b %RC%
+'''
+
+[[test]]
+name = "BIOS：在测试盘上造一个 Windows 后重建引导"
+firmware = "bios"
+params = { win = "W:" }
+setup = '''
+(echo select disk 1& echo clean& echo convert mbr& echo create partition primary& echo format quick fs=ntfs label=T& echo assign letter=W& echo active) > X:\fx.txt
+diskpart /s X:\fx.txt || exit /b 1
+xcopy X:\Windows\Boot W:\Windows\Boot\ /e /i /q /h >nul || exit /b 1
+mkdir W:\Windows\System32\config
+reg save HKLM\SYSTEM W:\Windows\System32\config\SYSTEM /y >nul
+'''
+verify = '''
+if not exist W:\Boot\BCD exit /b 1
+if not exist W:\bootmgr exit /b 1
+'''
+
+[[test]]
+name = "UEFI：在测试盘上造一个 Windows 后重建引导"
+firmware = "uefi"
+params = { win = "W:" }
+setup = '''
+(echo select disk 1& echo clean& echo convert gpt& echo create partition efi size=100& echo format quick fs=fat32& echo create partition primary& echo format quick fs=ntfs label=T& echo assign letter=W) > X:\fx.txt
+diskpart /s X:\fx.txt || exit /b 1
+xcopy X:\Windows\Boot W:\Windows\Boot\ /e /i /q /h >nul || exit /b 1
+mkdir W:\Windows\System32\config
+reg save HKLM\SYSTEM W:\Windows\System32\config\SYSTEM /y >nul
+'''
+verify = '''
+mountvol S: /S
+if not exist S:\EFI\Microsoft\Boot\BCD (mountvol S: /D & exit /b 1)
+mountvol S: /D
+'''

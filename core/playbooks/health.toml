@@ -1,0 +1,55 @@
+id = "health"
+title = "体检"
+danger = "safe"
+summary = "处理器、内存、硬盘 SMART、电池、驱动识别情况。只读，不改任何东西。"
+
+[[step]]
+name = "处理器"
+run = '''
+wmic cpu get Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed /value | more
+'''
+
+[[step]]
+name = "内存"
+run = '''
+wmic os get TotalVisibleMemorySize,FreePhysicalMemory /value | more
+wmic memorychip get Capacity,Speed,Manufacturer,PartNumber /value | more
+'''
+
+[[step]]
+name = "硬盘 SMART"
+weight = 3
+run = '''
+set N=0
+for /f "tokens=1" %%D in ('smartctl --scan 2^>nul') do (
+  set /a N+=1
+  smartctl -H -i %%D
+  if errorlevel 8 echo [警告] %%D SMART 报告硬盘有问题，请尽快备份
+)
+if "%N%"=="0" echo 没有可读 SMART 的硬盘（虚拟机、部分 USB 硬盘盒、VMD 未装驱动时常见）
+wmic diskdrive get Index,Model,Size,InterfaceType,Status /value | more
+'''
+
+[[step]]
+name = "电池"
+run = '''
+wmic path Win32_Battery get Name,EstimatedChargeRemaining,BatteryStatus /value 2>nul | more
+wmic /namespace:\\root\wmi path BatteryStaticData get DesignedCapacity /value 2>nul | more
+wmic /namespace:\\root\wmi path BatteryFullChargedCapacity get FullChargedCapacity /value 2>nul | more
+exit /b 0
+'''
+
+[[step]]
+name = "驱动识别"
+run = '''
+echo 缺驱动的设备（空 = 全部识别）：
+wmic path Win32_PnPEntity where "ConfigManagerErrorCode<>0" get Name,DeviceID /value | more
+echo 网卡：
+wmic nic where "PhysicalAdapter=TRUE" get Name,NetEnabled /value | more
+'''
+
+[[test]]
+name = "QEMU 上跑完全部 5 步"
+verify = '''
+exit /b 0
+'''

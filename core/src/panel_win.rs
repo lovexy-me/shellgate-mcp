@@ -1,0 +1,257 @@
+//! Win32 native panel (AI-PE): the only window after the PE boots. Lives in the ShellGate process on
+//! its own UI thread and reads the same event bus as the web panel and the AI (net, playbook, log).
+//! Plain user32 controls only (no comctl32, no COM), so it also runs in a bare WinPE.
+
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateFontW, GetStockObject, DEFAULT_GUI_FONT, HFONT};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::Settings;
+
+struct Ui {
+    s: Settings,
+    rt: tokio::runtime::Handle,
+    status: isize, hw: isize, prog: isize, log: isize, src: isize, disk: isize, user: isize, bkey: isize, ssid: isize, psk: isize,
+}
+static UI: OnceLock<Ui> = OnceLock::new();
+static HW_TEXT: Mutex<(String, Vec<String>, Vec<String>)> = Mutex::new((String::new(), Vec::new(), Vec::new()));
+
+const B_HEALTH: usize = 101; const B_FIXBOOT: usize = 102; const B_RESETPW: usize = 103; const B_INSTALL: usize = 104; const B_CANCEL: usize = 105;
+const B_LOCAL: usize = 111; const B_LAN: usize = 112; const B_TUNNEL: usize = 113; const B_WIFI: usize = 114;
+const B_CMD: usize = 121; const B_TOOLS: usize = 122; const B_REBOOT: usize = 123; const B_OFF: usize = 124;
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+fn set_text(h: isize, t: &str) {
+    let w = wide(&t.replace("\r\n", "\n").replace('\n', "\r\n"));
+    unsafe { SetWindowTextW(h as HWND, w.as_ptr()); }
+}
+fn get_text(h: isize) -> String {
+    let mut b = vec![0u16; 1024];
+    let n = unsafe { GetWindowTextW(h as HWND, b.as_mut_ptr(), b.len() as i32) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize]).trim().to_string()
+}
+
+/// Start the panel thread (returns at once).
+pub fn start(s: Settings, rt: tokio::runtime::Handle) {
+    std::thread::spawn(move || unsafe { run(s, rt) });
+    std::thread::spawn(|| loop { refresh_hardware(); std::thread::sleep(std::time::Duration::from_secs(30)); });
+}
+
+/// Disks, network cards and devices without a driver, via wmic (hidden).
+fn refresh_hardware() {
+    let q = |args: &[&str]| -> String {
+        let mut c = std::process::Command::new("wmic");
+        crate::platform::scrub_env_std(&mut c);
+        use std::os::windows::process::CommandExt;
+        c.args(args).creation_flags(0x0800_0000).stdin(std::process::Stdio::null());
+        c.output().map(|o| crate::platform::decode_output(&o.stdout)).unwrap_or_default()
+    };
+    let vals = |t: &str, k: &str| -> Vec<String> { t.lines().filter_map(|l| l.trim().strip_prefix(&format!("{k}=")).map(|v| v.trim().to_string())).collect() };
+    let d = q(&["diskdrive", "get", "Index,Model,Size", "/value"]);
+    let (idx, model, size) = (vals(&d, "Index"), vals(&d, "Model"), vals(&d, "Size"));
+    let disks: Vec<String> = idx.iter().enumerate().map(|(i, x)| format!("{x}  {}  {} GB", model.get(i).cloned().unwrap_or_default(),
+        size.get(i).and_then(|s| s.parse::<u64>().ok()).map(|b| b / 1_000_000_000).unwrap_or(0))).collect();
+    let nics = vals(&q(&["nic", "where", "PhysicalAdapter=TRUE", "get", "Name", "/value"]), "Name");
+    let bad = vals(&q(&["path", "Win32_PnPEntity", "where", "ConfigManagerErrorCode<>0", "get", "Name", "/value"]), "Name");
+    let mut t = format!("硬盘：{}\n", if disks.is_empty() { "没识别到（新笔记本可能要 Intel VMD/RST 驱动）".to_string() } else { format!("已识别 {} 块 — {}", disks.len(), disks.join("；")) });
+    t += &format!("网卡：{}\n", if nics.is_empty() { "没识别到".to_string() } else { format!("已识别 {} 块 — {}", nics.len(), nics.join("；")) });
+    t += &format!("缺驱动：{}", if bad.is_empty() { "无".to_string() } else { format!("{} 个 — {}", bad.len(), bad.iter().take(6).cloned().collect::<Vec<_>>().join("；")) });
+    let imgs = images();
+    if let Ok(mut h) = HW_TEXT.lock() { *h = (t, disks, imgs); }
+}
+
+/// Install images on the stick (not our own PE ISO).
+fn images() -> Vec<String> {
+    let stick = crate::playbook::builtin_vars().into_iter().find(|(k, _)| k == "stick").map(|x| x.1).unwrap_or_default();
+    if stick.is_empty() { return vec![]; }
+    let mut out = vec![];
+    for d in ["", "iso", "ISO", "images", "windows", "shellgate\\fixtures"] {
+        for e in std::fs::read_dir(format!("{stick}\\{d}")).into_iter().flatten().flatten() {
+            let p = e.path();
+            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ["iso", "wim", "esd"].contains(&ext.as_str()) && !(ext == "iso" && crate::ventoy::iso_volume_id(&p).is_some_and(|v| v.starts_with("SGPE_"))) {
+                out.push(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    out
+}
+
+fn status_text(s: &Settings) -> String {
+    let st = crate::events::state();
+    let net = &st["net"];
+    let mode = match s.net.as_str() { "local" => "仅本机", "lan" => "本机+局域网", _ => "本机+局域网+隧道" };
+    let up = crate::events::uptime() > 0 && !s.token.is_empty();
+    let mut t = format!("ShellGate {}  {}   模式：{mode}\n", env!("CARGO_PKG_VERSION"), if up { "在线" } else { "未启动（U 盘里没有 shellgate\\shellgate.env，剧本照样能用）" });
+    t += &format!("网络：{}   {}\n", net["phase"].as_str().unwrap_or("检测中"), net["summary"].as_str().unwrap_or(""));
+    if s.net.uses_tunnel() {
+        let c = crate::net::tunnel_log_state(&s.state_dir).0;
+        t += &format!("隧道：{}\n", if c > 0 { format!("已连接（{c} 条）") } else { "未连接".into() });
+    }
+    if s.net.listens_lan() {
+        if let Some(ip) = crate::net::primary_ipv4() { t += &format!("局域网管理：http://{ip}:{}/admin/\n", s.port); }
+    }
+    t
+}
+
+fn progress_text() -> String {
+    let Some(p) = crate::events::state_of("playbook") else { return "还没跑过剧本".into() };
+    let pct = p["pct"].as_u64().unwrap_or(0) as usize;
+    let bar: String = (0..20).map(|i| if i * 5 < pct { '■' } else { '□' }).collect();
+    let st = match p["state"].as_str() { Some("ok") => "完成", Some("fail") => "失败", _ => "进行中" };
+    format!("{}  {bar} {pct}%  第 {}/{} 步  {st}：{}", p["title"].as_str().unwrap_or(""), p["step"], p["steps"], p["message"].as_str().unwrap_or(""))
+}
+
+unsafe fn ctl(parent: HWND, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, font: HFONT) -> isize {
+    let hw = CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(), WS_CHILD | WS_VISIBLE | style, x, y, w, h, parent, id as _, GetModuleHandleW(std::ptr::null()), std::ptr::null());
+    SendMessageW(hw, WM_SETFONT, font as usize, 1);
+    hw as isize
+}
+
+unsafe fn run(s: Settings, rt: tokio::runtime::Handle) {
+    let cls = wide("ShellGateAIPEPanel");
+    let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: GetModuleHandleW(std::ptr::null()), lpszClassName: cls.as_ptr(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), hbrBackground: 16 as _, ..std::mem::zeroed() };
+    RegisterClassW(&wc);
+    let w = CreateWindowExW(0, cls.as_ptr(), wide("ShellGate AI-PE 维护面板").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        0, 0, 1024, 740, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+    let f = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, wide("Microsoft YaHei").as_ptr());
+    let font = if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f };
+    let st = WS_BORDER as u32;
+    let ro = (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_BORDER;
+    let status = ctl(w, "STATIC", "启动中…", st, 10, 10, 990, 90, 0, font);
+    let hw = ctl(w, "STATIC", "正在识别硬盘和网卡…", st, 10, 106, 990, 70, 0, font);
+    let mut x = 10;
+    for (id, t) in [(B_HEALTH, "体检"), (B_FIXBOOT, "修复引导"), (B_RESETPW, "重置密码"), (B_INSTALL, "装系统"), (B_CANCEL, "停止剧本")] {
+        ctl(w, "BUTTON", t, BS_PUSHBUTTON as u32, x, 184, 110, 30, id, font); x += 118;
+    }
+    ctl(w, "STATIC", "安装源", 0, 10, 224, 60, 24, 0, font);
+    let src = ctl(w, "COMBOBOX", "", (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32 | WS_VSCROLL, 70, 220, 420, 200, 0, font);
+    ctl(w, "STATIC", "磁盘", 0, 500, 224, 40, 24, 0, font);
+    let disk = ctl(w, "COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL, 540, 220, 230, 200, 0, font);
+    ctl(w, "STATIC", "账户", 0, 780, 224, 40, 24, 0, font);
+    let user = ctl(w, "EDIT", "Administrator", (ES_AUTOHSCROLL as u32) | WS_BORDER, 820, 220, 180, 26, 0, font);
+    ctl(w, "STATIC", "BitLocker 恢复密钥（没加密就空着）", 0, 10, 256, 260, 24, 0, font);
+    let bkey = ctl(w, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_BORDER, 270, 252, 500, 26, 0, font);
+    let prog = ctl(w, "STATIC", "还没跑过剧本", st, 10, 286, 990, 26, 0, font);
+    let log = ctl(w, "EDIT", "", ro, 10, 318, 990, 280, 0, font);
+    x = 10;
+    for (id, t) in [(B_LOCAL, "仅本机"), (B_LAN, "本机+局域网"), (B_TUNNEL, "本机+局域网+隧道")] {
+        ctl(w, "BUTTON", t, BS_PUSHBUTTON as u32, x, 606, 150, 28, id, font); x += 156;
+    }
+    ctl(w, "STATIC", "Wi-Fi", 0, 490, 610, 40, 24, 0, font);
+    let ssid = ctl(w, "EDIT", &s.wifi_ssid, (ES_AUTOHSCROLL as u32) | WS_BORDER, 535, 606, 150, 26, 0, font);
+    let psk = ctl(w, "EDIT", "", (ES_AUTOHSCROLL | ES_PASSWORD) as u32 | WS_BORDER, 690, 606, 150, 26, 0, font);
+    ctl(w, "BUTTON", "保存 Wi-Fi", BS_PUSHBUTTON as u32, 846, 606, 154, 28, B_WIFI, font);
+    x = 10;
+    for (id, t) in [(B_CMD, "命令行"), (B_TOOLS, "工具菜单"), (B_REBOOT, "重启"), (B_OFF, "关机")] {
+        ctl(w, "BUTTON", t, BS_PUSHBUTTON as u32, x, 642, 110, 28, id, font); x += 118;
+    }
+    let _ = UI.set(Ui { s, rt, status, hw, prog, log, src, disk, user, bkey, ssid, psk });
+    ShowWindow(w, SW_MAXIMIZE);
+    SetTimer(w, 1, 1000, None);
+    let mut m: MSG = std::mem::zeroed();
+    while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+fn combo_fill(h: isize, items: &[String]) {
+    unsafe {
+        let cur = get_text(h);
+        SendMessageW(h as HWND, CB_RESETCONTENT, 0, 0);
+        for it in items { SendMessageW(h as HWND, CB_ADDSTRING, 0, wide(it).as_ptr() as LPARAM); }
+        if cur.is_empty() && !items.is_empty() { SendMessageW(h as HWND, CB_SETCURSEL, 0, 0); } else { set_text(h, &cur); }
+    }
+}
+
+static LAST_HW: Mutex<String> = Mutex::new(String::new());
+
+fn tick(u: &Ui) {
+    set_text(u.status, &status_text(&u.s));
+    set_text(u.prog, &progress_text());
+    let mut log = crate::playbook::log_tail(60);
+    if log.is_empty() {
+        log = crate::events::recent(30).into_iter().map(|(_, m)| m).collect::<Vec<_>>().join("\n");
+    }
+    if get_text(u.log) != log.chars().take(1023).collect::<String>().trim() {
+        set_text(u.log, &log);
+        unsafe { SendMessageW(u.log as HWND, 0x00B6, 0, 100000); }
+    }
+    let (t, disks, imgs) = HW_TEXT.lock().map(|h| h.clone()).unwrap_or_default();
+    let mut last = LAST_HW.lock().unwrap_or_else(|e| e.into_inner());
+    if !t.is_empty() && *last != t {
+        set_text(u.hw, &t);
+        combo_fill(u.disk, &disks);
+        combo_fill(u.src, &imgs);
+        *last = t;
+    }
+}
+
+fn ask(text: &str) -> bool {
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("ShellGate AI-PE").as_ptr(), MB_OKCANCEL | MB_ICONWARNING) == IDOK }
+}
+fn say(text: &str) {
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("ShellGate AI-PE").as_ptr(), MB_OK); }
+}
+
+fn start_playbook(u: &Ui, id: &str, params: serde_json::Value) {
+    if crate::playbook::running() { say("有剧本还在跑，先等它结束或点「停止剧本」。"); return; }
+    let p = match crate::playbook::find(&u.s, id) { Ok(p) => p, Err(e) => { say(&e); return; } };
+    let vals = match p.bind(&params) { Ok(v) => v, Err(e) => { say(&format!("参数不对：{e}")); return; } };
+    let warn = match p.danger.as_str() { "destroy" => Some(format!("{}\n\n会清空数据，确定继续？", p.summary)), "change" => Some(format!("{}\n\n确定继续？", p.summary)), _ => None };
+    if let Some(w) = warn { if !ask(&w) { return; } }
+    u.rt.spawn(crate::playbook::run(u.s.clone(), p, vals));
+}
+
+fn set_mode(u: &Ui, m: &str) {
+    if u.s.token.is_empty() { say("U 盘里没有 shellgate\\shellgate.env，没法切换。"); return; }
+    match crate::config::set_keys(std::path::Path::new(&u.s.env_file), &[("net", Some(m.to_string()))]) {
+        Ok(()) => { u.rt.spawn(async { crate::request_restart() }); }
+        Err(e) => say(&format!("保存失败：{e}")),
+    }
+}
+
+fn shell(cmd: &str, args: &[&str]) {
+    let _ = std::process::Command::new(cmd).args(args).spawn();
+}
+
+unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(u) = UI.get() else { return DefWindowProcW(w, msg, wp, lp) };
+    match msg {
+        WM_TIMER => { tick(u); 0 }
+        WM_CLOSE => { if ask("关闭面板？（关掉后在命令行运行 shellgate --panel 可重新打开）") { DestroyWindow(w); } 0 }
+        WM_DESTROY => { PostQuitMessage(0); 0 }
+        WM_COMMAND => {
+            let disk = get_text(u.disk).split_whitespace().next().unwrap_or("").to_string();
+            match wp & 0xffff {
+                B_HEALTH => start_playbook(u, "health", serde_json::json!({})),
+                B_FIXBOOT => start_playbook(u, "fixboot", serde_json::json!({})),
+                B_RESETPW => start_playbook(u, "resetpw", serde_json::json!({"user": get_text(u.user), "bitlocker_key": get_text(u.bkey)})),
+                B_INSTALL => start_playbook(u, "install", serde_json::json!({"source": get_text(u.src), "disk": disk, "user": "User"})),
+                B_CANCEL => { if crate::playbook::cancel() { say("已停止。"); } }
+                B_LOCAL => set_mode(u, "local"),
+                B_LAN => set_mode(u, "lan"),
+                B_TUNNEL => set_mode(u, "tunnel"),
+                B_WIFI => {
+                    let (ss, pk) = (get_text(u.ssid), get_text(u.psk));
+                    if !pk.is_empty() && !(8..=63).contains(&pk.chars().count()) { say("Wi-Fi 密码要 8 到 63 位。"); }
+                    else if u.s.token.is_empty() { say("U 盘里没有 shellgate\\shellgate.env，没法保存。"); }
+                    else if crate::config::set_keys(std::path::Path::new(&u.s.env_file), &[("wifi_ssid", Some(ss).filter(|x| !x.is_empty())), ("wifi_psk", Some(pk).filter(|x| !x.is_empty()))]).is_ok() {
+                        u.rt.spawn(async { crate::request_restart() });
+                    }
+                }
+                B_CMD => shell("cmd.exe", &["/k", "cd /d X:\\"]),
+                B_TOOLS => shell("mshta.exe", &["X:\\Program Files\\ShellGatePE\\menu.hta"]),
+                B_REBOOT => { if ask("重启电脑？") { shell("wpeutil", &["reboot"]); } }
+                B_OFF => { if ask("关机？") { shell("wpeutil", &["shutdown"]); } }
+                _ => {}
+            }
+            0
+        }
+        _ => DefWindowProcW(w, msg, wp, lp),
+    }
+}

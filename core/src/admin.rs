@@ -101,6 +101,7 @@ pub fn connection_info(s: &Settings, with_token: bool) -> Value {
         "config": s.env_file,
         "redact": s.redact,
         "desktop": s.desktop,
+        "wifi_ssid": s.wifi_ssid,
     });
     if with_token {
         v["token"] = json!(s.token);
@@ -133,6 +134,9 @@ async fn status(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap) -> Response {
     let mut c = crate::redact::Counts::default();
     let ev: Vec<Value> = events::recent(60).into_iter().map(|(t, m)| json!({"t": t, "m": red.text(&m, &mut c)})).collect();
     v["events"] = json!(ev);
+    let (links, online) = tokio::task::spawn_blocking(|| (crate::netup::links(), crate::netup::online())).await.unwrap_or_default();
+    v["links"] = json!(links.iter().map(crate::netup::Link::json).collect::<Vec<_>>());
+    v["online"] = json!(online);
     let (_, _, tail) = crate::net::tunnel_log_state(&ctx.s.state_dir);
     v["tunnel_log"] = json!(tail.iter().map(|l| red.text(&crate::redact::mask_ingress_hosts(l), &mut c)).collect::<Vec<_>>());
     j(StatusCode::OK, v)
@@ -192,6 +196,15 @@ async fn settings_post(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, body: Byt
         }
         changes.push(("public_url", if u.is_empty() { None } else { Some(u.to_string()) }));
     }
+    if let Some(w) = a.get("wifi_ssid").and_then(Value::as_str) {
+        let w = w.trim();
+        changes.push(("wifi_ssid", if w.is_empty() { None } else { Some(w.to_string()) }));
+        let k = a.get("wifi_psk").and_then(Value::as_str).unwrap_or("");
+        if !k.is_empty() && !(8..=63).contains(&k.chars().count()) {
+            return j(StatusCode::OK, json!({"status": "error", "error": "Wi-Fi password must be 8 to 63 characters"}));
+        }
+        changes.push(("wifi_psk", if k.is_empty() { None } else { Some(k.to_string()) }));
+    }
     let mut new_tok = None;
     if a.get("new_token").and_then(Value::as_bool) == Some(true) {
         let t = policy::random_hex(24);
@@ -213,6 +226,67 @@ async fn settings_post(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, body: Byt
     }
 }
 
+async fn playbooks(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap) -> Response {
+    if !authorized(&ctx, &h) {
+        return unauth().await;
+    }
+    j(StatusCode::OK, json!({"status": "ok", "playbooks": crate::playbook::all(&ctx.s).iter().map(|p| p.summary_json()).collect::<Vec<_>>(),
+        "running": crate::playbook::running(), "progress": events::state_of("playbook"), "log_tail": crate::playbook::log_tail(200)}))
+}
+
+/// Start a playbook from a panel: the person at the panel already confirmed it there.
+async fn playbook_run(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&ctx, &h) {
+        return unauth().await;
+    }
+    let a: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    if a.get("cancel").and_then(Value::as_bool) == Some(true) {
+        return j(StatusCode::OK, json!({"status": if crate::playbook::cancel() { "cancelling" } else { "idle" }}));
+    }
+    let r = crate::playbook::find(&ctx.s, a["id"].as_str().unwrap_or("")).and_then(|p| p.bind(a.get("params").unwrap_or(&json!({}))).map(|v| (p, v)));
+    match r {
+        Err(e) => j(StatusCode::OK, json!({"status": "error", "error": e})),
+        Ok(_) if crate::playbook::running() => j(StatusCode::OK, json!({"status": "error", "error": "another playbook is running"})),
+        Ok((p, v)) => {
+            events::ev(format!("admin: playbook {} started from a panel", p.id));
+            tokio::spawn(crate::playbook::run(ctx.s.clone(), p, v));
+            j(StatusCode::OK, json!({"status": "started"}))
+        }
+    }
+}
+
+/// Server-sent events: the backlog after `?after=<seq>` (or Last-Event-ID), then live events, redacted.
+async fn events_sse(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap, q: axum::extract::RawQuery) -> Response {
+    if !authorized(&ctx, &h) {
+        return unauth().await;
+    }
+    let after = q.0.as_deref().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("after=")))
+        .or_else(|| h.get("last-event-id").and_then(|v| v.to_str().ok()))
+        .and_then(|v| v.parse().ok()).unwrap_or(0u64);
+    let (old, rx) = events::subscribe(after);
+    let red = crate::redact::for_settings(&ctx.s, true);
+    let first = format!("event: state\ndata: {}\n\n", events::state());
+    let init: std::collections::VecDeque<String> = std::iter::once(first).chain(old.iter().map(sse_line)).collect();
+    let stream = futures_util::stream::unfold((init, rx, red), |(mut q, mut rx, red)| async move {
+        let line = match q.pop_front() {
+            Some(l) => l,
+            None => match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+                Ok(Ok(e)) => sse_line(&e),
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => format!("event: state\ndata: {}\n\n", events::state()),
+                Ok(Err(_)) => return None,
+                Err(_) => ": keepalive\n\n".to_string(),
+            },
+        };
+        let mut c = crate::redact::Counts::default();
+        Some((Ok::<_, std::convert::Infallible>(red.text(&line, &mut c)), (q, rx, red)))
+    });
+    ([(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-store")], axum::body::Body::from_stream(stream)).into_response()
+}
+
+fn sse_line(e: &events::Event) -> String {
+    format!("id: {}\nevent: {}\ndata: {}\n\n", e.seq, e.k, e.json())
+}
+
 async fn restart(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap) -> Response {
     if !authorized(&ctx, &h) {
         return unauth().await;
@@ -230,6 +304,9 @@ fn routes(s: Settings, key: String) -> Router {
         .route("/api/cloudflare", post(cf))
         .route("/api/settings", post(settings_post))
         .route("/api/restart", post(restart))
+        .route("/api/events", get(events_sse))
+        .route("/api/playbooks", get(playbooks))
+        .route("/api/playbook", post(playbook_run))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(ctx)
 }

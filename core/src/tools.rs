@@ -372,6 +372,11 @@ impl App {
                 a.extend(crate::desktop::definitions());
             }
         }
+        if cfg!(windows) {
+            if let Value::Array(a) = &mut v {
+                a.extend(playbook_definitions());
+            }
+        }
         if cfg!(target_os = "android") {
             if let Value::Array(a) = &mut v {
                 a.extend(crate::android::definitions());
@@ -1275,6 +1280,26 @@ impl App {
                 let mut jobs = self.jobs.lock().await;
                 Ok(ok(jobs.start(s, cmd, &cwd)?.summary()))
             }
+            "playbook_list" => Ok(json!({"status": "ok", "playbooks": crate::playbook::all(s).iter().map(|p| p.summary_json()).collect::<Vec<_>>()})),
+            "playbook_run" => {
+                let p = crate::playbook::find(s, req_str(a, "id")?)?;
+                let vals = p.bind(a.get("params").unwrap_or(&json!({})))?;
+                if p.danger != "safe" {
+                    let why = format!("{}（{}）：{}", p.title, if p.danger == "destroy" { "会清空数据" } else { "会改动系统" }, p.summary);
+                    if let Some(b) = self.confirm_gate("playbook_run", a, vec![why]) {
+                        return Ok(b);
+                    }
+                }
+                if crate::playbook::running() {
+                    return Err("another playbook is running; see playbook_status".into());
+                }
+                let st = s.clone();
+                tokio::spawn(crate::playbook::run(st, p, vals));
+                Ok(json!({"status": "started", "next": "poll playbook_status"}))
+            }
+            "playbook_status" => Ok(json!({"status": "ok", "running": crate::playbook::running(),
+                "progress": crate::events::state_of("playbook"), "log_tail": crate::playbook::log_tail(arg_i64(a, "tail", 40).clamp(1, 500) as usize)})),
+            "playbook_cancel" => Ok(json!({"status": if crate::playbook::cancel() { "cancelling" } else { "idle" }})),
             "job_output" => {
                 let mut jobs = self.jobs.lock().await;
                 let job = jobs.get(req_str(a, "job_id")?)?;
@@ -2082,4 +2107,15 @@ fn scrub_logged_args(name: &str, args: &Value) -> Value {
     }
     scrub_value(name, &mut logged);
     logged
+}
+
+/// MCP definitions of the playbook tools (AI-PE: the AI repairs a machine only through these).
+pub fn playbook_definitions() -> Vec<Value> {
+    vec![
+        json!({"name": "playbook_list", "description": "The fixed repair playbooks (install, fixboot, resetpw, health, ...): id, title, danger (safe|change|destroy), parameters and steps.", "inputSchema": {"type": "object", "properties": {}}}),
+        json!({"name": "playbook_run", "description": "Start a playbook by id with its parameters. change/destroy playbooks answer confirmation_required first: ask the user, then call again with the same arguments and the confirm_code. Progress: playbook_status (the panels show it too).",
+               "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "description": "name -> value, see playbook_list"}, "confirm_code": {"type": "string", "description": "One-time code from the confirmation_required answer, only after the user agreed"}}, "required": ["id"]}}),
+        json!({"name": "playbook_status", "description": "Current or last playbook: step i of n, percent, state run|ok|fail, and the last lines of its log.", "inputSchema": {"type": "object", "properties": {"tail": {"type": "integer", "description": "Log lines, default 40"}}}}),
+        json!({"name": "playbook_cancel", "description": "Stop the running playbook (its current step's process tree is killed; finished steps are rolled back where they define a rollback only on failure).", "inputSchema": {"type": "object", "properties": {}}}),
+    ]
 }

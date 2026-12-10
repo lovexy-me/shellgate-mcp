@@ -70,6 +70,27 @@ pub fn temp_dirs() -> Vec<String> {
 
 /// Running inside Windows PE (official WinPE, Windows Setup, FirPE, HotPE, WePE, ...):
 /// every WinPE has `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT`.
+/// "uefi" or "bios" (how this machine booted).
+pub fn firmware() -> &'static str {
+    #[cfg(windows)]
+    {
+        // GetFirmwareType is Windows 8+: look it up at run time so the exe still loads on 7/XP
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let mut t: i32 = 0;
+        unsafe {
+            let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+            if let Some(f) = GetProcAddress(k, b"GetFirmwareType\0".as_ptr()) {
+                let f: unsafe extern "system" fn(*mut i32) -> i32 = std::mem::transmute(f);
+                if f(&mut t) != 0 && t == 2 { return "uefi"; }
+                return "bios";
+            }
+        }
+        if std::env::var("firmware_type").map(|v| v.eq_ignore_ascii_case("UEFI")).unwrap_or(false) { "uefi" } else { "bios" }
+    }
+    #[cfg(unix)]
+    { if Path::new("/sys/firmware/efi").exists() { "uefi" } else { "bios" } }
+}
+
 pub fn is_winpe() -> bool {
     #[cfg(windows)]
     {
@@ -336,8 +357,8 @@ pub fn is_secret_env_name(k: &str) -> bool {
 /// Names of the variables to strip from a child's environment: the secret names above, plus any
 /// variable whose value is the access token or the tunnel token, whatever it is called.
 pub fn secret_env_keys() -> Vec<std::ffi::OsString> {
-    let secrets: Vec<String> = ["SHELLGATE_TOKEN", "SHELLGATE_TUNNEL_TOKEN"].iter()
-        .filter_map(|k| crate::config::var(k)).filter(|v| v.len() >= 16).collect();
+    let secrets: Vec<String> = ["SHELLGATE_TOKEN", "SHELLGATE_TUNNEL_TOKEN", "SHELLGATE_WIFI_PSK"].iter()
+        .filter_map(|k| crate::config::var(k)).filter(|v| v.len() >= 8).collect();
     std::env::vars_os()
         .filter(|(k, v)| {
             is_secret_env_name(&k.to_string_lossy()) || v.to_str().map(|v| secrets.iter().any(|s| v.contains(s.as_str()))).unwrap_or(false)

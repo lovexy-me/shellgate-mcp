@@ -55,7 +55,7 @@ for %%F in ("%SRC%") do if /i "%%~xF"==".iso" goto iso
 goto noiso
 :iso
 set "ISODRV="
-if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "try{$i=Mount-DiskImage -ImagePath '%SRC%' -PassThru -ErrorAction Stop;($i|Get-Volume).DriveLetter}catch{}"`) do set "ISODRV=%%D:"
+if not defined SG_FORCE_7Z if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "try{$i=Mount-DiskImage -ImagePath '%SRC%' -PassThru -ErrorAction Stop;($i|Get-Volume).DriveLetter}catch{}"`) do set "ISODRV=%%D:"
 if defined ISODRV if exist "!ISODRV!\sources\" (echo [i] ISO 已挂载到 !ISODRV!& set "SRC=!ISODRV!" & goto noiso)
 rem 7za（精简版）不认 ISO/UDF，必须用完整版 7z.exe（和 7z.dll 同目录）
 set "SZ=" & set "SZLITE="

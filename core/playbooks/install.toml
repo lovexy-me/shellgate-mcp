@@ -1,0 +1,201 @@
+id = "install"
+title = "装系统"
+danger = "destroy"
+summary = "清空一块磁盘并装 Windows：BitLocker 检查 → 可选备份 → 分区 → 释放镜像（wim/esd/iso）→ 注入驱动 → 无人值守（本地账户，免联网，免 TPM 检查）→ 可选优化 → 放入 ShellGate → 写引导。"
+
+[[param]]
+name = "source"
+label = "安装源（iso、wim 或 esd 的完整路径）"
+pattern = '^[A-Za-z]:\\.+\.(iso|wim|esd|swm)$'
+
+[[param]]
+name = "disk"
+label = "目标磁盘号（会被清空）"
+pattern = '^\d{1,2}$'
+
+[[param]]
+name = "index"
+label = "版本序号"
+default = "1"
+pattern = '^\d{1,2}$'
+
+[[param]]
+name = "fw"
+label = "启动方式"
+default = "auto"
+choices = ["auto", "uefi", "bios"]
+
+[[param]]
+name = "user"
+label = "本地账户名"
+default = "User"
+pattern = '^[^\\/:*?\[\]=+;,@]{1,20}$'
+
+[[param]]
+name = "backup"
+label = "先把这块磁盘上的 Windows 分区备份到 U 盘（yes/no）"
+default = "no"
+choices = ["yes", "no"]
+
+[[param]]
+name = "optimize"
+label = "装后优化：关广告推荐和遥测（yes/no）"
+default = "no"
+choices = ["yes", "no"]
+
+[[param]]
+name = "extract"
+label = "ISO 的打开方式（auto=先挂载再 7z；7z=只用 7z）"
+default = "auto"
+choices = ["auto", "7z"]
+
+[[precheck]]
+name = "安装源和磁盘都在，且不是 U 盘本身"
+run = '''
+if not exist "{source}" (echo 找不到安装源 {source} & exit /b 1)
+(echo select disk {disk}& echo detail disk) > X:\sgdk.txt
+diskpart /s X:\sgdk.txt > X:\sgdk.out
+find /i "Disk ID" X:\sgdk.out >nul || find /i "磁盘 ID" X:\sgdk.out >nul || (echo 没有磁盘 {disk} & type X:\sgdk.out & exit /b 1)
+set "SL={stick}"
+if defined SL find /i " %SL:~0,1% " X:\sgdk.out >nul && (echo 磁盘 {disk} 就是 U 盘，拒绝 & exit /b 1)
+exit /b 0
+'''
+
+[[precheck]]
+name = "BitLocker 检查"
+run = '''
+for /f "tokens=2,3" %%a in ('find /i "Volume " X:\sgdk.out') do (
+  manage-bde -status %%b: 2>nul | find /i "Protection On" >nul && (echo 分区 %%b: 开着 BitLocker，清空会丢数据；先确认或在剧本「重置密码」里解锁 & exit /b 1)
+)
+exit /b 0
+'''
+
+[[step]]
+name = "备份旧系统"
+when = "backup"
+weight = 5
+run = '''
+if "{stick}"=="" (echo 没找到 U 盘，不能备份 & exit /b 1)
+set "V="
+for /f "tokens=2,3" %%a in ('find /i "Volume " X:\sgdk.out') do if not defined V if exist "%%b:\Windows\System32\config\SYSTEM" set "V=%%b:"
+if not defined V (echo 磁盘 {disk} 上没有 Windows，跳过备份 & exit /b 0)
+mkdir "{stick}\backup" 2>nul
+"{pedir}\wimlib\wimlib-imagex.exe" capture %V%\ "{stick}\backup\disk{disk}-%date:~0,4%%date:~5,2%%date:~8,2%.wim" "disk{disk}" --compress=fast
+'''
+
+[[step]]
+name = "分区"
+weight = 2
+run = '''
+set "FW={fw}"
+if /i "%FW%"=="auto" set "FW={firmware}"
+call "{pedir}\bin\win-disk.cmd" layout {disk} %FW% --apply
+if not exist W:\ (echo 分区后没有 W: & exit /b 1)
+'''
+
+[[step]]
+name = "释放系统镜像"
+weight = 20
+run = '''
+if /i "{extract}"=="7z" set SG_FORCE_7Z=1
+call "{pedir}\bin\win-install.cmd" apply "{source}" W: --index {index}
+if not exist W:\Windows\System32\ntoskrnl.exe (echo 释放后没有 ntoskrnl.exe & exit /b 1)
+'''
+
+[[step]]
+name = "注入驱动"
+optional = true
+weight = 2
+run = '''
+if "{stick}"=="" exit /b 0
+if not exist "{stick}\shellgate\drivers\" (echo U 盘上没有 drivers 目录，跳过 & exit /b 0)
+call "{pedir}\bin\win-install.cmd" drivers W: "{stick}\shellgate\drivers"
+'''
+
+[[step]]
+name = "无人值守（本地账户）"
+run = '''
+mkdir W:\Windows\Panther 2>nul
+> W:\Windows\Panther\unattend.xml (
+echo ^<?xml version="1.0" encoding="utf-8"?^>
+echo ^<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"^>
+echo ^<settings pass="oobeSystem"^>^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"^>
+echo ^<OOBE^>^<HideEULAPage^>true^</HideEULAPage^>^<HideOnlineAccountScreens^>true^</HideOnlineAccountScreens^>^<HideWirelessSetupInOOBE^>true^</HideWirelessSetupInOOBE^>^<ProtectYourPC^>3^</ProtectYourPC^>^</OOBE^>
+echo ^<UserAccounts^>^<LocalAccounts^>^<LocalAccount wcm:action="add"^>^<Name^>{user}^</Name^>^<Group^>Administrators^</Group^>^<Password^>^<Value^>^</Value^>^<PlainText^>true^</PlainText^>^</Password^>^</LocalAccount^>^</LocalAccounts^>^</UserAccounts^>
+echo ^<TimeZone^>China Standard Time^</TimeZone^>
+echo ^</component^>^<component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"^>^<InputLocale^>zh-CN^</InputLocale^>^<SystemLocale^>zh-CN^</SystemLocale^>^<UILanguage^>zh-CN^</UILanguage^>^<UserLocale^>zh-CN^</UserLocale^>^</component^>^</settings^>
+echo ^</unattend^>
+)
+reg load HKLM\SGSW W:\Windows\System32\config\SOFTWARE >nul 2>&1 && (
+  reg add HKLM\SGSW\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f >nul
+  reg unload HKLM\SGSW >nul
+)
+reg load HKLM\SGSY W:\Windows\System32\config\SYSTEM >nul 2>&1 && (
+  reg add HKLM\SGSY\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f >nul
+  reg add HKLM\SGSY\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f >nul
+  reg add HKLM\SGSY\Setup\MoSetup /v AllowUpgradesWithUnsupportedTPMOrCPU /t REG_DWORD /d 1 /f >nul
+  reg unload HKLM\SGSY >nul
+)
+if not exist W:\Windows\Panther\unattend.xml exit /b 1
+'''
+
+[[step]]
+name = "装后优化"
+when = "optimize"
+optional = true
+run = '''
+reg load HKLM\SGSW W:\Windows\System32\config\SOFTWARE >nul || exit /b 1
+reg add HKLM\SGSW\Policies\Microsoft\Windows\CloudContent /v DisableWindowsConsumerFeatures /t REG_DWORD /d 1 /f >nul
+reg add HKLM\SGSW\Policies\Microsoft\Windows\DataCollection /v AllowTelemetry /t REG_DWORD /d 0 /f >nul
+reg add HKLM\SGSW\Policies\Microsoft\Windows\AdvertisingInfo /v DisabledByGroupPolicy /t REG_DWORD /d 1 /f >nul
+reg unload HKLM\SGSW >nul
+'''
+
+[[step]]
+name = "放入 ShellGate（开机即服务）"
+optional = true
+run = '''
+if "{stick}"=="" (echo 没找到 U 盘配置，跳过 & exit /b 0)
+mkdir W:\ProgramData\shellgate 2>nul
+copy /y "{pedir}\..\ShellGate\shellgate.exe" W:\ProgramData\shellgate\ >nul || exit /b 1
+copy /y "{stick}\shellgate\shellgate.env" W:\ProgramData\shellgate\ >nul || exit /b 1
+mkdir W:\Windows\Setup\Scripts 2>nul
+> W:\Windows\Setup\Scripts\SetupComplete.cmd (
+  echo sc create shellgate binPath= "C:\ProgramData\shellgate\shellgate.exe --service --env-file C:\ProgramData\shellgate\shellgate.env" start= auto DisplayName= "ShellGate"
+  echo sc failure shellgate reset= 86400 actions= restart/5000/restart/30000/restart/60000
+  echo sc start shellgate
+)
+'''
+
+[[step]]
+name = "写引导"
+weight = 2
+run = '''
+set "FW={fw}"
+if /i "%FW%"=="auto" set "FW={firmware}"
+if /i "%FW%"=="uefi" (call "{pedir}\bin\win-disk.cmd" boot W: S: uefi) else (call "{pedir}\bin\win-disk.cmd" boot W: W: bios)
+if /i "%FW%"=="uefi" (if not exist S:\EFI\Microsoft\Boot\BCD exit /b 1) else (if not exist W:\Boot\BCD exit /b 1)
+'''
+
+[[test]]
+name = "UEFI：测试 ISO 挂载释放到磁盘 1，全流程"
+firmware = "uefi"
+params = { source = "{stick}\\fixtures\\aipe-test.iso", disk = "1" }
+verify = '''
+if not exist W:\Windows\Panther\unattend.xml exit /b 1
+if not exist W:\Windows\System32\ntoskrnl.exe exit /b 1
+'''
+
+[[test]]
+name = "BIOS：只用 7z 解 ISO（11-12 缺陷），全流程"
+firmware = "bios"
+params = { source = "{stick}\\fixtures\\aipe-test.iso", disk = "1", extract = "7z" }
+verify = '''
+if not exist W:\Windows\System32\ntoskrnl.exe exit /b 1
+if not exist W:\bootmgr exit /b 1
+'''
+
+[[test]]
+name = "拒绝把系统装到 U 盘所在磁盘"
+params = { source = "{stick}\\fixtures\\aipe-test.iso", disk = "0" }
+expect = "failed"

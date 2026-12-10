@@ -1,6 +1,6 @@
 @echo off
 rem ShellGate PE boot sequence (runs once from startnet.cmd):
-rem   1. find the Ventoy stick: the drive with \shellgate\shellgate.env that is the Ventoy stick (ventoy\ventoy.json or label Ventoy), else the first drive with it
+rem   1. find the boot stick (shellgate --find-stick: the drive holding the ISO we booted, then the Ventoy stick)
 rem   2. logs to <stick>\shellgate\logs\pe-<date>.log
 rem   3. load drivers from <stick>\shellgate\drivers  (any *.inf, recursive)   -- like FirPE/HotPE's external driver dir
 rem   4. load plugins from <stick>\shellgate\plugins  (*.cmd run, *.7z unpacked to X:\Plugins\<name> + its autorun.cmd)
@@ -11,19 +11,10 @@ setlocal EnableExtensions EnableDelayedExpansion
 set "SG=X:\Program Files\ShellGate\shellgate.exe"
 set "PEDIR=X:\Program Files\ShellGatePE"
 set "STICK="
-rem prefer the Ventoy stick we booted from (\ventoy\ventoy.json, then volume label Ventoy);
-rem the first drive letter with a config is only the fallback
-for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-  if not defined STICK if exist "%%d:\shellgate\shellgate.env" if exist "%%d:\ventoy\ventoy.json" set "STICK=%%d:"
-)
-if not defined STICK for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-  if not defined STICK if exist "%%d:\shellgate\shellgate.env" (
-    vol %%d: 2>nul | findstr /i /e /c:"Ventoy" >nul && set "STICK=%%d:"
-  )
-)
-for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-  if not defined STICK if exist "%%d:\shellgate\shellgate.env" set "STICK=%%d:"
-)
+rem the stick we booted from: the drive holding the ISO whose volume id is in sgpe-id.txt (shellgate --find-stick),
+rem then the Ventoy stick (ventoy\ventoy.json, label Ventoy), then the first drive with a config
+for /f "delims=" %%s in ('call "%SG%" --find-stick 2^>nul') do set "STICK=%%s"
+if defined STICK (>X:\sg-stick.txt echo !STICK!) else (del X:\sg-stick.txt 2>nul)
 if not defined STICK (
   echo [ShellGate PE] 没找到 \shellgate\shellgate.env（Ventoy 盘根目录）。ShellGate 未启动；菜单仍可用。
   set "LOG=X:\shellgate-pe.log"
@@ -73,10 +64,13 @@ if defined STICK if exist "!STICK!\shellgate\pe.ini" (
 )
 "%SG%" --display !RES! >> "!LOG!" 2>&1
 
-rem ---- ShellGate (cmd stays the main path; PowerShell is a bonus inside this PE)
+rem ---- ShellGate (AI-PE: `shellgate --pe` runs this with "noserver" and starts the server itself)
+if /i "%~1"=="noserver" goto :done
 if defined STICK (
   echo [shellgate] start, config !STICK!\shellgate\shellgate.env >> "!LOG!"
-  start "ShellGate" /min cmd /c ""%SG%" --env-file "!STICK!\shellgate\shellgate.env" >> "!LOG!" 2>&1"
+  start "" /b cmd /c ""%SG%" --env-file "!STICK!\shellgate\shellgate.env" >> "!LOG!" 2>&1"
 )
+
+:done
 endlocal & set "PATH=%PATH%;X:\Program Files\ShellGatePE\bin;X:\Program Files\ShellGatePE\cloudflared;X:\Program Files\ShellGatePE\aria2;X:\Program Files\ShellGatePE\dufs;X:\Program Files\ShellGatePE\smartmontools;X:\Program Files\ShellGatePE\7zip;X:\Program Files\ShellGatePE\wimlib;X:\Program Files\ShellGatePE\testdisk;X:\Program Files\ShellGatePE\explorerpp;X:\Program Files\ShellGatePE\notepadpp"
 exit /b 0

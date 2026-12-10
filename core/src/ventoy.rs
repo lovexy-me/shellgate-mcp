@@ -608,3 +608,99 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 }
+
+// ---------------------------------------------------------------- boot stick (AI-PE)
+
+/// Volume identifier of an ISO 9660 image (primary volume descriptor, bytes 40..72 of sector 16).
+pub fn iso_volume_id(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let mut b = [0u8; 40];
+    f.seek(SeekFrom::Start(16 * 2048)).ok()?;
+    std::io::Read::read_exact(&mut f, &mut b[..6]).ok()?;
+    if &b[1..6] != b"CD001" { return None; }
+    f.seek(SeekFrom::Start(16 * 2048 + 40)).ok()?;
+    let mut id = [0u8; 32];
+    std::io::Read::read_exact(&mut f, &mut id).ok()?;
+    Some(String::from_utf8_lossy(&id).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// `*.iso` files in a root and up to two folders down (Ventoy keeps images anywhere).
+fn isos_under(root: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = e.path();
+        let ft = match e.file_type() { Ok(t) => t, Err(_) => continue };
+        if ft.is_dir() && depth > 0 {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if !n.starts_with('$') && n != "system volume information" { isos_under(&p, depth - 1, out); }
+        } else if ft.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso")) {
+            out.push(p);
+        }
+    }
+}
+
+/// The stick this PE booted from, among `roots` (root path, volume label) that carry
+/// `shellgate/shellgate.env`: the one holding the ISO whose volume id is `boot_id` (the PE build
+/// writes its random ISO label to sgpe-id.txt), else the Ventoy stick (ventoy/ventoy.json, then
+/// label "Ventoy"), else the first. Returns the root and how it was chosen.
+pub fn pick_stick(roots: &[(String, String)], boot_id: Option<&str>) -> Option<(String, &'static str)> {
+    let cands: Vec<&(String, String)> = roots.iter().filter(|(r, _)| Path::new(r).join("shellgate").join("shellgate.env").is_file()).collect();
+    if let Some(id) = boot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        for (r, _) in &cands {
+            let mut v = vec![];
+            isos_under(Path::new(r), 2, &mut v);
+            if v.iter().any(|p| iso_volume_id(p).as_deref() == Some(id)) {
+                return Some((r.clone(), "boot-iso"));
+            }
+        }
+    }
+    cands.iter().find(|(r, _)| Path::new(r).join(CONFIG_REL).is_file()).map(|(r, _)| (r.clone(), "ventoy-json"))
+        .or_else(|| cands.iter().find(|(_, l)| l.eq_ignore_ascii_case(LABEL)).map(|(r, _)| (r.clone(), "ventoy-label")))
+        .or_else(|| cands.first().map(|(r, _)| (r.clone(), "first")))
+}
+
+/// `pick_stick` over the mounted volumes, with the boot id from `%SystemRoot%\System32\sgpe-id.txt`.
+pub fn boot_stick() -> Option<(String, &'static str)> {
+    let id = std::env::var("SystemRoot").ok().and_then(|r| fs::read_to_string(Path::new(&r).join("System32").join("sgpe-id.txt")).ok());
+    let roots: Vec<(String, String)> = platform::volumes().into_iter().map(|v| (v.root, v.label)).collect();
+    pick_stick(&roots, id.as_deref())
+}
+
+#[cfg(test)]
+mod stick_tests {
+    use super::*;
+
+    fn fake(dir: &Path, iso: Option<(&str, &str)>, env: bool, vjson: bool) {
+        fs::create_dir_all(dir).unwrap();
+        if env { fs::create_dir_all(dir.join("shellgate")).unwrap(); fs::write(dir.join("shellgate/shellgate.env"), "token=x\n").unwrap(); }
+        if vjson { fs::create_dir_all(dir.join("ventoy")).unwrap(); fs::write(dir.join("ventoy/ventoy.json"), "{}").unwrap(); }
+        if let Some((rel, id)) = iso {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut b = vec![0u8; 17 * 2048];
+            b[16 * 2048] = 1;
+            b[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+            let mut idb = [b' '; 32];
+            idb[..id.len()].copy_from_slice(id.as_bytes());
+            b[16 * 2048 + 40..16 * 2048 + 72].copy_from_slice(&idb);
+            fs::write(p, b).unwrap();
+        }
+    }
+
+    #[test]
+    fn boot_iso_beats_ventoy_and_order() {
+        let t = std::env::temp_dir().join(format!("sgstick-{}", crate::policy::random_hex(4)));
+        let (c, d, e) = (t.join("c"), t.join("d"), t.join("e"));
+        fake(&c, None, true, false);                                    // old folder on the hard disk
+        fake(&d, Some(("iso/pe.iso", "SGPE_OTHER")), true, true);       // another Ventoy stick
+        fake(&e, Some(("tools/pe/ShellGatePE.iso", "SGPE_1A2B3C4D")), true, false); // the one we booted
+        let roots: Vec<(String, String)> = [(&c, "OS"), (&d, "Ventoy"), (&e, "USB")].iter().map(|(p, l)| (p.to_string_lossy().to_string(), l.to_string())).collect();
+        assert_eq!(pick_stick(&roots, Some("SGPE_1A2B3C4D\r\n")).map(|x| x.1), Some("boot-iso"));
+        assert_eq!(pick_stick(&roots, Some("SGPE_1A2B3C4D")).unwrap().0, roots[2].0);
+        assert_eq!(pick_stick(&roots, None).unwrap(), (roots[1].0.clone(), "ventoy-json"));
+        assert_eq!(pick_stick(&roots[..1], None).unwrap().1, "first");
+        assert_eq!(iso_volume_id(&d.join("iso/pe.iso")).as_deref(), Some("SGPE_OTHER"));
+        assert!(pick_stick(&[(t.join("none").to_string_lossy().to_string(), String::new())], None).is_none());
+        let _ = fs::remove_dir_all(&t);
+    }
+}

@@ -120,25 +120,31 @@ def dump_for_log(a, png):
 
 
 def boot(a):
-    qemu = os.environ.get("QEMU", r"C:\Program Files\qemu\qemu-system-x86_64.exe")
-    img = os.path.join(os.path.dirname(qemu), "qemu-img.exe")
+    win = os.name == "nt"
+    qemu = os.environ.get("QEMU", r"C:\Program Files\qemu\qemu-system-x86_64.exe" if win else "qemu-system-x86_64")
+    img = os.path.join(os.path.dirname(qemu), "qemu-img.exe") if win else "qemu-img"
+    accel = "tcg,thread=multi" if win or not os.path.exists("/dev/kvm") else "kvm"
     tgt = os.path.join(a.out, "target.qcow2")
     subprocess.run([img, "create", "-q", "-f", "qcow2", tgt, "8G"], check=True)
-    cmd = [qemu, "-m", "3072", "-smp", "4", "-accel", "tcg,thread=multi", "-display", "none", "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
+    cmd = [qemu, "-m", "3072", "-smp", "4", "-accel", accel, "-display", "none", "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
            "-device", "ahci,id=ahci",
-           "-drive", f"if=none,id=d0,format=vpc,file={a.disks}\\stick.vhd", "-device", "ide-hd,drive=d0,bus=ahci.0",
+           "-drive", f"if=none,id=d0,format=vpc,file={os.path.join(a.disks, 'stick.vhd')}", "-device", "ide-hd,drive=d0,bus=ahci.0",
            "-drive", f"if=none,id=d1,format=qcow2,file={tgt}", "-device", "ide-hd,drive=d1,bus=ahci.1",
-           "-drive", f"if=none,id=d2,format=vpc,file={a.disks}\\decoy.vhd", "-device", "ide-hd,drive=d2,bus=ahci.2",
+           "-drive", f"if=none,id=d2,format=vpc,file={os.path.join(a.disks, 'decoy.vhd')}", "-device", "ide-hd,drive=d2,bus=ahci.2",
            "-drive", f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={a.iso}", "-device", "ide-cd,drive=cd,bus=ahci.3,bootindex=0",
            "-nic", f"user,model=e1000,hostfwd=tcp:127.0.0.1:{PORT}-:8790",
            "-device", "qemu-xhci", "-netdev", "user,id=u1,net=10.0.3.0/24", "-device", "usb-net,netdev=u1"]
     if a.firmware == "uefi":
-        share = os.path.join(os.path.dirname(qemu), "share")
-        vars_ = os.path.join(a.out, "efivars.fd")
         import shutil
-        shutil.copy(os.path.join(share, "edk2-i386-vars.fd"), vars_)
-        cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={os.path.join(share, 'edk2-x86_64-code.fd')}",
-                "-drive", f"if=pflash,format=raw,file={vars_}"]
+        if win:
+            share = os.path.join(os.path.dirname(qemu), "share")
+            code, vsrc = os.path.join(share, "edk2-x86_64-code.fd"), os.path.join(share, "edk2-i386-vars.fd")
+        else:
+            code = next(p for p in ["/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd"] if os.path.exists(p))
+            vsrc = code.replace("CODE", "VARS")
+        vars_ = os.path.join(a.out, "efivars.fd")
+        shutil.copy(vsrc, vars_)
+        cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={code}", "-drive", f"if=pflash,format=raw,file={vars_}"]
     return subprocess.Popen(cmd, stdout=open(os.path.join(a.out, "qemu.log"), "w"), stderr=subprocess.STDOUT)
 
 
@@ -146,7 +152,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True); ap.add_argument("--disks", required=True)
     ap.add_argument("--firmware", choices=["bios", "uefi"], required=True); ap.add_argument("--out", required=True)
-    ap.add_argument("--boot-timeout", type=int, default=1500)
+    ap.add_argument("--boot-timeout", type=int, default=900)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     token = open(os.path.join(a.disks, "token.txt")).read().strip()

@@ -18,7 +18,7 @@ Write-Host "::add-mask::$fake"
 function New-Vhd($path, $mb, $label, $letter) {
     if (Test-Path $path) { Remove-Item $path -Force }
     @"
-create vdisk file="$path" maximum=$mb type=fixed
+create vdisk file="$path" maximum=$mb type=expandable
 select vdisk file="$path"
 attach vdisk
 create partition primary

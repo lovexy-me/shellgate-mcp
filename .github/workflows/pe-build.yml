@@ -109,38 +109,22 @@ jobs:
         run: |
           & editions\pe\pe-build\Test-ShellGatePE.ps1 -Out "$PWD\build\pe" -Arch ${{ matrix.arch }}
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      # ---- AI-PE QEMU regression (headless, TCG): every row of the feature-test table, BIOS then UEFI.
-      - uses: actions/setup-python@v5
-        if: steps.want.outputs.go == 'true' && matrix.arch == 'amd64'
-        with: { python-version: "3.12" }
-      - name: QEMU + test disks
+      # ---- AI-PE QEMU regression: the Windows job builds the test disks; the KVM job on Linux boots them.
+      # ISO + disks travel through the Actions cache (repo-internal, unlike artifacts, which anyone signed
+      # in can download: the WinPE licence forbids redistributing the image).
+      - name: Test disks for the QEMU regression
         if: steps.want.outputs.go == 'true' && matrix.arch == 'amd64'
         shell: pwsh
         run: |
-          choco install qemu -y --no-progress | Out-Null
-          if (-not (Test-Path 'C:\Program Files\qemu\qemu-system-x86_64.exe')) { throw 'qemu not installed' }
-          & editions\pe\ci\prep-disks.ps1 -Iso "$PWD\build\pe\ShellGatePE-amd64.iso" -Out "$env:RUNNER_TEMP\aipe"
-      - name: QEMU regression (BIOS)
+          & editions\pe\ci\prep-disks.ps1 -Iso "$PWD\build\pe\ShellGatePE-amd64.iso" -Out "$PWD\aipe-cache"
+          Copy-Item build\pe\ShellGatePE-amd64.iso aipe-cache\
+          Get-ChildItem aipe-cache | Format-Table Name, Length
+      - uses: actions/cache/save@v4
         if: steps.want.outputs.go == 'true' && matrix.arch == 'amd64'
-        run: python editions/pe/ci/pe_e2e.py --iso build/pe/ShellGatePE-amd64.iso --disks "${{ runner.temp }}/aipe" --firmware bios --out e2e
-      - name: QEMU regression (UEFI)
-        if: always() && steps.want.outputs.go == 'true' && matrix.arch == 'amd64'
-        shell: pwsh
-        run: |
-          & editions\pe\ci\prep-disks.ps1 -Iso "$PWD\build\pe\ShellGatePE-amd64.iso" -Out "$env:RUNNER_TEMP\aipe"
-          python editions/pe/ci/pe_e2e.py --iso build/pe/ShellGatePE-amd64.iso --disks "$env:RUNNER_TEMP\aipe" --firmware uefi --out e2e
-      - name: Feature-test table and screenshots
-        if: always() && steps.want.outputs.go == 'true' && matrix.arch == 'amd64'
-        uses: actions/upload-artifact@v4
         with:
-          name: aipe-e2e-${{ matrix.arch }}
-          path: |
-            e2e/*.md
-            e2e/*.json
-            e2e/*.png
-            e2e/*.log
-          retention-days: 7
-          if-no-files-found: ignore
+          path: aipe-cache
+          key: aipe-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
       - name: Build report (text only)
         if: always() && steps.want.outputs.go == 'true'
         uses: actions/upload-artifact@v4
@@ -183,3 +167,43 @@ jobs:
           $tag = "pe-test-${{ github.run_id }}-${{ matrix.arch }}"
           gh release create $tag --repo ${{ github.repository }} --target ${{ github.sha }} --prerelease --title "$tag (age-encrypted, temporary)" --notes "Temporary age-encrypted test image; unusable without the maintainer's private key. Will be deleted after download." (Get-ChildItem enc).FullName
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  e2e:
+    # Boot the PE headless under KVM and run every row of the feature-test table (BIOS and UEFI).
+    # Phase 2 adds arch: x86 to the matrix.
+    needs: pe
+    if: github.event.inputs.arch != 'x86'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64]
+        firmware: [bios, uefi]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: aipe-cache
+          key: aipe-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: KVM + QEMU
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf >/dev/null
+          qemu-system-x86_64 --version; ls -la /dev/kvm
+      - name: QEMU regression (${{ matrix.firmware }})
+        run: python3 editions/pe/ci/pe_e2e.py --iso aipe-cache/ShellGatePE-amd64.iso --disks aipe-cache --firmware ${{ matrix.firmware }} --out e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aipe-e2e-${{ matrix.arch }}-${{ matrix.firmware }}
+          path: |
+            e2e/*.md
+            e2e/*.json
+            e2e/*.png
+            e2e/*.log
+          retention-days: 7
+          if-no-files-found: ignore

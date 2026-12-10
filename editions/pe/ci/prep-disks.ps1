@@ -39,6 +39,9 @@ New-Item -ItemType Directory -Force "$stage\img\Windows\System32\config", "$stag
 robocopy "$env:SystemRoot\Boot" "$stage\img\Windows\Boot" /E /NFL /NDL /NJH /NJS | Out-Null
 Copy-Item "$env:SystemRoot\System32\ntoskrnl.exe", "$env:SystemRoot\System32\winload.exe", "$env:SystemRoot\System32\winload.efi" "$stage\img\Windows\System32\" -EA SilentlyContinue
 Copy-Item "$env:SystemRoot\System32\config\BCD-Template" "$stage\img\Windows\System32\config\" -EA SilentlyContinue
+# bcdboot (BFSVC) loads Windows\System32\bootstr.dll and its MUI from the target
+Copy-Item "$env:SystemRoot\System32\bootstr.dll" "$stage\img\Windows\System32\" -EA SilentlyContinue
+foreach ($l in 'en-US', 'zh-CN') { if (Test-Path "$env:SystemRoot\System32\$l\bootstr.dll.mui") { New-Item -ItemType Directory -Force "$stage\img\Windows\System32\$l" | Out-Null; Copy-Item "$env:SystemRoot\System32\$l\bootstr.dll.mui" "$stage\img\Windows\System32\$l\" } }
 reg save HKLM\SOFTWARE "$stage\img\Windows\System32\config\SOFTWARE" /y | Out-Null
 reg save HKLM\SYSTEM "$stage\img\Windows\System32\config\SYSTEM" /y | Out-Null
 dism /Capture-Image /ImageFile:"$stage\iso\sources\install.wim" /CaptureDir:"$stage\img" /Name:"AIPE-TEST" /Compress:fast | Out-Null

@@ -180,7 +180,7 @@ if /i "%FW%"=="uefi" (if not exist S:\EFI\Microsoft\Boot\BCD exit /b 1) else (if
 [[test]]
 name = "UEFI：测试 ISO 挂载释放到磁盘 1，全流程"
 firmware = "uefi"
-params = { source = "{stick}\\fixtures\\aipe-test.iso", disk = "1" }
+params = { source = "{stick}\\shellgate\\fixtures\\aipe-test.iso", disk = "1" }
 verify = '''
 if not exist W:\Windows\Panther\unattend.xml exit /b 1
 if not exist W:\Windows\System32\ntoskrnl.exe exit /b 1
@@ -189,7 +189,7 @@ if not exist W:\Windows\System32\ntoskrnl.exe exit /b 1
 [[test]]
 name = "BIOS：只用 7z 解 ISO（11-12 缺陷），全流程"
 firmware = "bios"
-params = { source = "{stick}\\fixtures\\aipe-test.iso", disk = "1", extract = "7z" }
+params = { source = "{stick}\\shellgate\\fixtures\\aipe-test.iso", disk = "1", extract = "7z" }
 verify = '''
 if not exist W:\Windows\System32\ntoskrnl.exe exit /b 1
 if not exist W:\bootmgr exit /b 1
@@ -197,5 +197,5 @@ if not exist W:\bootmgr exit /b 1
 
 [[test]]
 name = "拒绝把系统装到 U 盘所在磁盘"
-params = { source = "{stick}\\fixtures\\aipe-test.iso", disk = "0" }
+params = { source = "{stick}\\shellgate\\fixtures\\aipe-test.iso", disk = "0" }
 expect = "failed"

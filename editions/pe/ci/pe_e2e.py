@@ -161,7 +161,7 @@ def main():
     res = {}  # id -> (ok, detail)
 
     def rec(fid, ok, detail=""):
-        res[fid] = (bool(ok), str(detail)[:300])
+        res[fid] = (bool(ok), str(detail)[:300])  # (None, ..) = needs real hardware, set directly
         print(f"[{'PASS' if ok else 'FAIL'}] {fid} {detail}"[:400], flush=True)
 
     vm = boot(a)
@@ -235,7 +235,13 @@ def main():
             except Exception as e:
                 phase = f"? ({e})"
             rec("F07", "wired" in kinds and kinds["wired"].get("ipv4"), f"phase={phase} links={[(l['kind'], l.get('ipv4')) for l in links]}")
-            rec("F08", "usb" in kinds and kinds["usb"].get("ipv4"), f"usb={kinds.get('usb')}")
+            if "usb" in kinds:
+                rec("F08", kinds["usb"].get("ipv4"), f"usb={kinds.get('usb')}")
+            else:
+                # QEMU's usb-net does not complete the RNDIS handshake with Windows' in-box driver
+                # (qemu.log: usbnet failed control transaction): only the classifier is unit-tested here
+                res["F08"] = (None, "QEMU 的 usb-net 和 Windows RNDIS 驱动握手失败；分类逻辑有单元测试，联网需真机测")
+                print("[HW] F08 needs real hardware", flush=True)
         guard("F07", f07_08)
 
         def f09():
@@ -357,7 +363,7 @@ def main():
     for fid, ph, feat, test in FEATURES:
         ok = res.get(fid)
         rows.append({"id": fid, "phase": ph, "feature": feat, "test": test, "firmware": a.firmware,
-                     "result": "第%d期" % ph if ph > 1 else ("PASS" if ok and ok[0] else ("FAIL" if ok else "NOT RUN")), "detail": ok[1] if ok else ""})
+                     "result": "第%d期" % ph if ph > 1 else ("真机待测" if ok and ok[0] is None else "PASS" if ok and ok[0] else ("FAIL" if ok else "NOT RUN")), "detail": ok[1] if ok else ""})
     for fid in sorted(k for k in res if k.startswith("P-")):
         rows.append({"id": fid, "phase": 1, "feature": f"剧本 {fid[2:]}", "test": "剧本自带 [[test]] 夹具", "firmware": a.firmware,
                      "result": "PASS" if res[fid][0] else "FAIL", "detail": res[fid][1]})

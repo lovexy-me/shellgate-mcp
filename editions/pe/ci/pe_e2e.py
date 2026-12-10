@@ -224,12 +224,16 @@ def main():
             st, s = pe.http("GET", "/admin/api/status")
             links = s.get("links", []) if s else []
             kinds = {l["kind"]: l for l in links}
-            ev = pe.http("GET", "/admin/api/events?after=999999999", timeout=5, raw=True)
             phase = ""
             try:
-                phase = json.loads(ev[1].split(b"data: ", 1)[1].split(b"\n", 1)[0]).get("net", {}).get("phase", "")
-            except Exception:
-                pass
+                import http.client
+                c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+                c.request("GET", "/admin/api/events", headers={"Authorization": "Bearer " + token})
+                first = c.getresponse().read1(65536)
+                c.close()
+                phase = json.loads(first.split(b"data: ", 1)[1].split(b"\n", 1)[0]).get("net", {}).get("phase", "")
+            except Exception as e:
+                phase = f"? ({e})"
             rec("F07", "wired" in kinds and kinds["wired"].get("ipv4"), f"phase={phase} links={[(l['kind'], l.get('ipv4')) for l in links]}")
             rec("F08", "usb" in kinds and kinds["usb"].get("ipv4"), f"usb={kinds.get('usb')}")
         guard("F07", f07_08)
@@ -304,7 +308,11 @@ def main():
                 oks.append(ok)
                 notes.append(f"{t['name']}: {got}{'' if v_ok else ' verify-failed'}")
                 if not ok:
-                    open(os.path.join(a.out, f"{p['id']}-{i}.log"), "w", encoding="utf-8").write(s.get("log_tail", ""))
+                    lt = s.get("log_tail", "")
+                    open(os.path.join(a.out, f"{p['id']}-{i}.log"), "w", encoding="utf-8").write(lt)
+                    print(f"::group::{p['id']} / {t['name']} log", flush=True)
+                    print("\n".join(lt.splitlines()[-60:]), flush=True)
+                    print("::endgroup::", flush=True)
                 if p["id"] == "install" and t.get("params", {}).get("extract") == "7z":
                     rec("F12", ok, t["name"])
                 if p["id"] == "health":

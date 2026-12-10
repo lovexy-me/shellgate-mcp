@@ -25,6 +25,10 @@ on:
         description: "diagnostics: comma list of optional components to add instead of all (e.g. WMI,NetFX)"
         required: false
         default: ""
+      e2e_from_run:
+        description: "diagnostics: skip the build and rerun only the QEMU regression on the ISO + disks of this earlier run id"
+        required: false
+        default: ""
       prerelease:
         description: "also publish the age-encrypted ISO as a temporary prerelease (pe-test-*) so a machine without GitHub sign-in can fetch it; delete it after use"
         type: boolean
@@ -41,6 +45,7 @@ permissions:
 
 jobs:
   shellgate:
+    if: github.event.inputs.e2e_from_run == '' || github.event.inputs.e2e_from_run == null
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +69,7 @@ jobs:
 
   pe:
     needs: shellgate
+    if: github.event.inputs.e2e_from_run == '' || github.event.inputs.e2e_from_run == null
     runs-on: windows-latest
     permissions:
       contents: write   # only used by the opt-in prerelease step below
@@ -123,7 +129,7 @@ jobs:
         if: steps.want.outputs.go == 'true' && matrix.arch == 'amd64'
         with:
           path: aipe-cache
-          key: aipe-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          key: aipe-e2e-${{ github.run_id }}
           enableCrossOsArchive: true
       - name: Build report (text only)
         if: always() && steps.want.outputs.go == 'true'
@@ -172,7 +178,7 @@ jobs:
     # Boot the PE headless under KVM and run every row of the feature-test table (BIOS and UEFI).
     # Phase 2 adds arch: x86 to the matrix.
     needs: pe
-    if: github.event.inputs.arch != 'x86'
+    if: always() && github.event.inputs.arch != 'x86' && (needs.pe.result == 'success' || github.event.inputs.e2e_from_run != '')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -185,7 +191,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: aipe-cache
-          key: aipe-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          key: aipe-e2e-${{ github.event.inputs.e2e_from_run || github.run_id }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - name: KVM + QEMU

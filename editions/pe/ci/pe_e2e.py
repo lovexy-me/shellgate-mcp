@@ -126,7 +126,8 @@ def boot(a):
     accel = "tcg,thread=multi" if win or not os.path.exists("/dev/kvm") else "kvm"
     tgt = os.path.join(a.out, "target.qcow2")
     subprocess.run([img, "create", "-q", "-f", "qcow2", tgt, "8G"], check=True)
-    cmd = [qemu, "-m", "3072", "-smp", "4", "-accel", accel, "-display", "none", "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
+    cmd = [qemu, "-m", "3072", "-smp", "4", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max",  # WinPE 26100 needs SSE4.2/POPCNT (qemu64 hangs at the logo)
+           "-display", "none", "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
            "-device", "ahci,id=ahci",
            "-drive", f"if=none,id=d0,format=vpc,file={os.path.join(a.disks, 'stick.vhd')}", "-device", "ide-hd,drive=d0,bus=ahci.0",
            "-drive", f"if=none,id=d1,format=qcow2,file={tgt}", "-device", "ide-hd,drive=d1,bus=ahci.1",

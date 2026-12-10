@@ -90,12 +90,41 @@ def ppm_to_png(src, dst):
     open(dst, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
+def shot(a, name):
+    """Screen to <out>/<name>.png; returns the path or None."""
+    try:
+        ppm = os.path.join(a.out, "screen.ppm")
+        qmp("screendump", {"filename": ppm})
+        time.sleep(2)
+        png = os.path.join(a.out, f"{name}.png")
+        ppm_to_png(ppm, png)
+        os.remove(ppm)
+        return png
+    except Exception as e:
+        print("screendump:", e, flush=True)
+        return None
+
+
+def dump_for_log(a, png):
+    """The job log is the one thing always readable: print the screenshot (base64) and QEMU's log tail."""
+    if png and os.path.exists(png):
+        b = base64.b64encode(open(png, "rb").read()).decode()
+        print(f"::group::screenshot {os.path.basename(png)} base64 ({len(b)} chars)")
+        for i in range(0, len(b), 4000):
+            print("SGPNG " + b[i:i + 4000])
+        print("::endgroup::", flush=True)
+    try:
+        print("qemu.log tail:", open(os.path.join(a.out, "qemu.log"), errors="replace").read()[-2000:], flush=True)
+    except Exception:
+        pass
+
+
 def boot(a):
     qemu = os.environ.get("QEMU", r"C:\Program Files\qemu\qemu-system-x86_64.exe")
     img = os.path.join(os.path.dirname(qemu), "qemu-img.exe")
     tgt = os.path.join(a.out, "target.qcow2")
     subprocess.run([img, "create", "-q", "-f", "qcow2", tgt, "8G"], check=True)
-    cmd = [qemu, "-m", "3072", "-smp", "4", "-accel", "tcg,thread=multi", "-display", "none", "-qmp", "tcp:127.0.0.1:4444,server,nowait",
+    cmd = [qemu, "-m", "3072", "-smp", "4", "-accel", "tcg,thread=multi", "-display", "none", "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
            "-device", "ahci,id=ahci",
            "-drive", f"if=none,id=d0,format=vpc,file={a.disks}\\stick.vhd", "-device", "ide-hd,drive=d0,bus=ahci.0",
            "-drive", f"if=none,id=d1,format=qcow2,file={tgt}", "-device", "ide-hd,drive=d1,bus=ahci.1",
@@ -104,8 +133,12 @@ def boot(a):
            "-nic", f"user,model=e1000,hostfwd=tcp:127.0.0.1:{PORT}-:8790",
            "-device", "qemu-xhci", "-netdev", "user,id=u1,net=10.0.3.0/24", "-device", "usb-net,netdev=u1"]
     if a.firmware == "uefi":
-        code = os.path.join(os.path.dirname(qemu), "share", "edk2-x86_64-code.fd")
-        cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={code}"]
+        share = os.path.join(os.path.dirname(qemu), "share")
+        vars_ = os.path.join(a.out, "efivars.fd")
+        import shutil
+        shutil.copy(os.path.join(share, "edk2-i386-vars.fd"), vars_)
+        cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={os.path.join(share, 'edk2-x86_64-code.fd')}",
+                "-drive", f"if=pflash,format=raw,file={vars_}"]
     return subprocess.Popen(cmd, stdout=open(os.path.join(a.out, "qemu.log"), "w"), stderr=subprocess.STDOUT)
 
 
@@ -127,7 +160,12 @@ def main():
     vm = boot(a)
     t0 = time.time()
     up = False
+    n = 0
     while time.time() - t0 < a.boot_timeout and vm.poll() is None:
+        n += 1
+        if n % 12 == 0:
+            p = shot(a, f"boot-{a.firmware}-{int(time.time() - t0)}s")
+            print(f"boot {int(time.time() - t0)} s, screenshot {'ok' if p else 'failed'}", flush=True)
         try:
             st, _ = pe.http("GET", "/health", auth=False, timeout=5)
             if st == 200:
@@ -136,7 +174,9 @@ def main():
         except Exception:
             pass
         time.sleep(10)
-    rec("F01", up, f"{int(time.time() - t0)} s")
+    rec("F01", up, f"{int(time.time() - t0)} s" + ("" if vm.poll() is None else f", QEMU exited {vm.returncode}"))
+    if not up:
+        dump_for_log(a, shot(a, f"noboot-{a.firmware}"))
     try:
         if not up:
             raise SystemExit
@@ -289,13 +329,8 @@ def main():
     except SystemExit:
         pass
     finally:
-        try:
-            qmp("screendump", {"filename": os.path.join(a.out, "screen.ppm")})
-            time.sleep(2)
-            ppm_to_png(os.path.join(a.out, "screen.ppm"), os.path.join(a.out, f"screen-{a.firmware}.png"))
-            os.remove(os.path.join(a.out, "screen.ppm"))
-        except Exception as e:
-            print("screendump:", e)
+        if up:
+            dump_for_log(a, shot(a, f"screen-{a.firmware}"))
         vm.kill()
 
     # static check for the login race fix (runs anywhere)

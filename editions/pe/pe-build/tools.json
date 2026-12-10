@@ -13,46 +13,81 @@
       "id": "7zip",
       "name": "7-Zip",
       "category": "压缩/文件",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": "https://github.com/ip7z/7zip/releases/download/26.05/7z2605-extra.7z",
       "sha256": "f27a8f103c84785026edcba1f67faf1357225df9d19ddb0b7760d55947141bc7",
       "license": "LGPL-2.1 + unRAR restriction",
       "redistributable": true,
       "extract": "7z",
-      "files": {"amd64": ["x64/7za.exe", "x64/7za.dll"], "x86": ["7za.exe", "7za.dll"]},
+      "files": {
+        "amd64": [
+          "x64/7za.exe",
+          "x64/7za.dll"
+        ],
+        "x86": [
+          "7za.exe",
+          "7za.dll"
+        ]
+      },
       "note": "console 7za plus its DLL, for zip/7z. 7za cannot read ISO/UDF: win-install extracts install.wim from an ISO with the full 7z.exe + 7z.dll below"
     },
     {
       "id": "7zip-full",
       "name": "7-Zip (GUI 7zFM)",
       "category": "压缩/文件",
-      "arch": ["amd64"],
+      "arch": [
+        "amd64"
+      ],
       "url": "https://github.com/ip7z/7zip/releases/download/26.05/7z2605-x64.exe",
       "sha256": "fd99e86f57d8f429ef5ed045bf98315af962e2309b0f1ba87a147a44c71647d0",
       "license": "LGPL-2.1 + unRAR restriction",
       "redistributable": true,
       "extract": "7z",
-      "files": {"amd64": ["7zFM.exe", "7z.exe", "7z.dll", "7zG.exe", "Lang/zh-cn.txt"]},
+      "files": {
+        "amd64": [
+          "7zFM.exe",
+          "7z.exe",
+          "7z.dll",
+          "7zG.exe",
+          "Lang/zh-cn.txt"
+        ]
+      },
       "note": "required, not optional: full 7z.exe + 7z.dll (ISO/UDF support) for win-install apply <iso> when Mount-DiskImage is unavailable"
     },
     {
       "id": "7zip-x86",
       "name": "7-Zip (x86 GUI)",
       "category": "压缩/文件",
-      "arch": ["x86"],
+      "arch": [
+        "x86"
+      ],
       "url": "https://github.com/ip7z/7zip/releases/download/26.05/7z2605.exe",
       "sha256": "6435a470fe7c4769962dbed8a60c641ee21401c833ced06077c80e33e7845a5e",
       "license": "LGPL-2.1 + unRAR restriction",
       "redistributable": true,
       "extract": "7z",
-      "files": {"x86": ["7zFM.exe", "7z.exe", "7z.dll", "7zG.exe", "Lang/zh-cn.txt"]},
+      "files": {
+        "x86": [
+          "7zFM.exe",
+          "7z.exe",
+          "7z.dll",
+          "7zG.exe",
+          "Lang/zh-cn.txt"
+        ]
+      },
       "note": "required, not optional: full 7z.exe + 7z.dll (ISO/UDF support) for win-install apply <iso> when Mount-DiskImage is unavailable"
     },
     {
       "id": "wimlib",
       "name": "wimlib-imagex",
       "category": "备份还原/装机",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://wimlib.net/downloads/wimlib-1.14.4-windows-x86_64-bin.zip",
         "x86": "https://wimlib.net/downloads/wimlib-1.14.4-windows-i686-bin.zip"
@@ -64,14 +99,22 @@
       "license": "GPL-3.0 / LGPL-3.0",
       "redistributable": true,
       "extract": "zip",
-      "files": {"*": ["wimlib-imagex.exe", "libwim-15.dll"]},
+      "files": {
+        "*": [
+          "wimlib-imagex.exe",
+          "libwim-15.dll"
+        ]
+      },
       "note": "applies/captures WIM and ESD, and splits SWM; the fallback when dism is missing a format"
     },
     {
       "id": "testdisk",
       "name": "TestDisk / PhotoRec",
       "category": "数据恢复/分区恢复",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://www.cgsecurity.org/testdisk-7.2.win64.zip",
         "x86": "https://www.cgsecurity.org/testdisk-7.2.win.zip"
@@ -83,14 +126,21 @@
       "license": "GPL-2.0+",
       "redistributable": true,
       "extract": "zip",
-      "files": {"*": ["testdisk-7.2/*"]},
+      "files": {
+        "*": [
+          "testdisk-7.2/*"
+        ]
+      },
       "note": "qphotorec_win.exe is the Qt GUI; testdisk_win.exe is the console partition-table repair"
     },
     {
       "id": "explorerpp",
       "name": "Explorer++",
       "category": "文件管理器",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://github.com/derceg/explorerplusplus/releases/download/version-1.4.0/explorerpp_x64.zip",
         "x86": "https://github.com/derceg/explorerplusplus/releases/download/version-1.4.0/explorerpp_x86.zip"
@@ -102,14 +152,21 @@
       "license": "GPL-3.0",
       "redistributable": true,
       "extract": "zip",
-      "files": {"*": ["Explorer++.exe"]},
+      "files": {
+        "*": [
+          "Explorer++.exe"
+        ]
+      },
       "note": "the file manager; WinPE has no explorer shell"
     },
     {
       "id": "notepadpp",
       "name": "Notepad++ (portable)",
       "category": "编辑器",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9/npp.8.9.9.portable.minimalist.x64.7z",
         "x86": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9/npp.8.9.9.portable.7z"
@@ -121,14 +178,21 @@
       "license": "GPL-3.0",
       "redistributable": true,
       "extract": "7z",
-      "files": {"*": ["*"]},
+      "files": {
+        "*": [
+          "*"
+        ]
+      },
       "note": "WinPE's notepad.exe exists but cannot handle UTF-8/大文件; this is the real editor"
     },
     {
       "id": "aria2",
       "name": "aria2c",
       "category": "网络/下载",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
         "x86": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-32bit-build1.zip"
@@ -140,27 +204,40 @@
       "license": "GPL-2.0+ with OpenSSL exception",
       "redistributable": true,
       "extract": "zip",
-      "files": {"*": ["*/aria2c.exe"]},
+      "files": {
+        "*": [
+          "*/aria2c.exe"
+        ]
+      },
       "note": "resumable multi-connection download of an image over a bad line"
     },
     {
       "id": "dufs",
       "name": "dufs",
       "category": "网络/共享",
-      "arch": ["amd64"],
+      "arch": [
+        "amd64"
+      ],
       "url": "https://github.com/sigoden/dufs/releases/download/v0.47.0/dufs-v0.47.0-x86_64-pc-windows-msvc.zip",
       "sha256": "39a000b70de423b7200f17099fa734cb6e154d8c6ef6a7d4ec9b2961cb66d0f1",
       "license": "MIT / Apache-2.0",
       "redistributable": true,
       "extract": "zip",
-      "files": {"amd64": ["dufs.exe"]},
+      "files": {
+        "amd64": [
+          "dufs.exe"
+        ]
+      },
       "note": "one-command HTTP file server: pull data off the broken machine from a phone"
     },
     {
       "id": "cloudflared",
       "name": "cloudflared",
       "category": "网络/隧道",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://github.com/cloudflare/cloudflared/releases/download/2026.10.7/cloudflared-windows-amd64.exe",
         "x86": "https://github.com/cloudflare/cloudflared/releases/download/2026.10.7/cloudflared-windows-386.exe"
@@ -172,20 +249,33 @@
       "license": "Apache-2.0",
       "redistributable": true,
       "extract": "raw",
-      "files": {"*": ["cloudflared.exe"]},
+      "files": {
+        "*": [
+          "cloudflared.exe"
+        ]
+      },
       "note": "only used when the stick config says net=tunnel; no token is ever in the image"
     },
     {
       "id": "smartmontools",
       "name": "smartctl (smartmontools)",
       "category": "硬件检测",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": "https://sourceforge.net/projects/smartmontools/files/smartmontools/7.5/smartmontools-7.5-1.win32-setup.exe/download",
       "sha256": null,
       "license": "GPL-2.0+",
       "redistributable": true,
       "extract": "7z",
-      "files": {"*": ["bin/smartctl.exe", "bin/smartd.exe", "bin/drivedb.h"]},
+      "files": {
+        "*": [
+          "bin/smartctl.exe",
+          "bin/smartd.exe",
+          "bin/drivedb.h"
+        ]
+      },
       "optional": true,
       "note": "SourceForge has no stable per-file hash; pin it yourself with -PinHashes or accept the printed one"
     },
@@ -193,20 +283,35 @@
       "id": "cpuz",
       "name": "CPU-Z",
       "category": "硬件检测",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": "https://download.cpuid.com/cpu-z/cpu-z_2.17-en.zip",
       "sha256": "aa4d68627d441804ce5b6abe23ae630aee9e0492a69140aeec79da62c45c5215",
       "license": "proprietary freeware (CPUID EULA: no redistribution of a modified bundle)",
       "redistributable": false,
       "extract": "zip",
-      "files": {"amd64": ["cpuz_x64.exe", "cpuz.ini"], "x86": ["cpuz_x32.exe", "cpuz.ini"]},
+      "files": {
+        "amd64": [
+          "cpuz_x64.exe",
+          "cpuz.ini"
+        ],
+        "x86": [
+          "cpuz_x32.exe",
+          "cpuz.ini"
+        ]
+      },
       "optional": true
     },
     {
       "id": "everything",
       "name": "Everything",
       "category": "文件搜索",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": {
         "amd64": "https://www.voidtools.com/Everything-1.4.1.1032.x64.zip",
         "x86": "https://www.voidtools.com/Everything-1.4.1.1032.x86.zip"
@@ -218,20 +323,31 @@
       "license": "proprietary freeware (voidtools: free to use, redistribution not granted)",
       "redistributable": false,
       "extract": "zip",
-      "files": {"*": ["everything.exe", "Everything.lng"]},
+      "files": {
+        "*": [
+          "everything.exe",
+          "Everything.lng"
+        ]
+      },
       "optional": true
     },
     {
       "id": "diskgenius",
       "name": "DiskGenius",
       "category": "分区/数据恢复",
-      "arch": ["amd64"],
+      "arch": [
+        "amd64"
+      ],
       "url": null,
       "sha256": null,
       "license": "proprietary (free edition; no redistribution)",
       "redistributable": false,
       "extract": "zip",
-      "files": {"amd64": ["*"]},
+      "files": {
+        "amd64": [
+          "*"
+        ]
+      },
       "optional": true,
       "note": "缺口：eassos 的下载地址在中国大陆以外常不可达，且不允许再分发。把官方下载的 DiskGenius 便携包放进 drivers/../extras/diskgenius/，构建时会原样复制。"
     },
@@ -239,13 +355,24 @@
       "id": "virtio",
       "name": "virtio-win 驱动 (viostor, vioscsi, NetKVM, qxldod)",
       "category": "驱动",
-      "arch": ["amd64", "x86"],
+      "arch": [
+        "amd64",
+        "x86"
+      ],
       "url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.285-1/virtio-win-0.1.285.iso",
       "sha256": "e14cf2b94492c3e925f0070ba7fdfedeb2048c91eea9c5a5afb30232a3976331",
       "license": "GPL-2.0 / BSD (Red Hat virtio-win)",
       "redistributable": true,
       "extract": "driver-iso",
-      "files": {"*": ["viostor", "vioscsi", "NetKVM", "qxldod", "Balloon"]},
+      "files": {
+        "*": [
+          "viostor",
+          "vioscsi",
+          "NetKVM",
+          "qxldod",
+          "Balloon"
+        ]
+      },
       "optional": true,
       "note": "for QEMU/KVM and Proxmox VMs; harmless on real hardware. fedorapeople.org serves a bot-check page (~4 KB) to GitHub Actions runners, so on CI this is skipped; local builds get it. Without it, put the virtio-win drivers in the stick's drivers folder (loaded at boot)."
     }
@@ -268,6 +395,59 @@
       "redistributable": false,
       "manual": true,
       "note": "WinPE 自带常见 Intel/Realtek 有线网卡；无线请用 WinRE 底座（-Base winre）并把厂商 Wi-Fi 驱动放 drivers/<arch>/。"
+    }
+  ],
+  "driver_pack": [
+    {
+      "kind": "storage-intel-vmd-rst",
+      "query": "Intel Corporation - SCSIAdapter - 20",
+      "title": "^Intel Corporation - SCSIAdapter - (19|20)\\.",
+      "product": "Windows 1[01]",
+      "note": "新笔记本开了 VMD 时看到 NVMe 必需"
+    },
+    {
+      "kind": "storage-intel-vmd-rst-new",
+      "query": "Intel Volume Management Device",
+      "title": "SCSIAdapter Driver Update",
+      "product": "Windows 1[01]"
+    },
+    {
+      "kind": "lan-intel-i219",
+      "query": "Intel Net Driver Update 12.19",
+      "title": "Intel.*Net Driver Update \\(12\\.19",
+      "product": "Windows 1[01]"
+    },
+    {
+      "kind": "lan-realtek-pcie",
+      "query": "Realtek Net Driver Update 10",
+      "title": "^Realtek Net Driver Update \\(10\\.",
+      "product": "Windows 1[01]"
+    },
+    {
+      "kind": "lan-realtek-usb",
+      "query": "Realtek - Net - 1153",
+      "title": "^Realtek - Net - 115[36]\\.",
+      "product": "Windows 1[01]",
+      "note": "USB 有线网卡（RTL8153/8156）"
+    },
+    {
+      "kind": "wifi-intel",
+      "query": "Intel Corporation - Net - 23",
+      "title": "(Intel.*\\(23\\.|Intel Corporation - Net - 23\\.)",
+      "product": "Windows 1[01]",
+      "note": "PE 里用 Wi-Fi 需 WinRE 底座（-Base winre）；装机时一并注入"
+    },
+    {
+      "kind": "wifi-mediatek",
+      "query": "MediaTek Net Driver Update",
+      "title": "MediaTek.*Net Driver Update \\((3|5)\\.",
+      "product": "Windows 1[01]"
+    },
+    {
+      "kind": "wifi-realtek",
+      "query": "Realtek Semiconductor Corp. - Net - 2024",
+      "title": "Realtek Semiconductor Corp\\. - Net",
+      "product": "Windows 1[01]"
     }
   ]
 }

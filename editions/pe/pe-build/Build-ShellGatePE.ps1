@@ -359,6 +359,17 @@ try {
     New-Item -ItemType HardLink -Path $hl -Target (Join-Path $sgDir 'shellgate.exe') | Out-Null
 
     # --- drivers
+    # AI-PE driver pack (Intel VMD/RST, common wired and Wi-Fi NICs) from the Microsoft Update Catalog
+    if ($Skip -notcontains 'drivers' -and $Skip -notcontains 'driverpack' -and $Arch -eq 'amd64') {
+        & (Join-Path $PSScriptRoot 'Get-DriverPack.ps1') -Out (Join-Path $DrvStage 'pack') -Arch $Arch
+        Copy-Item (Join-Path $DrvStage 'pack\driver-pack.json') (Join-Path $Out 'driver-pack.json') -EA SilentlyContinue
+        # WinPE has no WLAN stack: Wi-Fi drivers go into the image only on a WinRE base; otherwise they are
+        # kept beside the ISO for the stick's shellgate\drivers (the install playbook injects them)
+        if ($Base -ne 'winre') {
+            New-Item -ItemType Directory -Force (Join-Path $Out 'stick-drivers') | Out-Null
+            Get-ChildItem (Join-Path $DrvStage 'pack') -Directory -Filter 'wifi-*' | Move-Item -Destination (Join-Path $Out 'stick-drivers') -Force
+        }
+    }
     $drvDirs = if ($Skip -contains 'drivers') { @() } else { @($DrvStage) + @($Drivers | Where-Object { $_ -and (Test-Path $_) }) }
     foreach ($d in $drvDirs) {
         if (-not (Get-ChildItem $d -Recurse -Filter *.inf -EA SilentlyContinue)) { continue }
@@ -436,6 +447,8 @@ if (-not $NoIso) {
     $efisys = & $pick @('efisys_noprompt.bin', 'efisys_EX_noprompt.bin', 'efisys.bin', 'efisys_EX.bin')
     Say "boot sectors: $etfs ; $efisys" Gray
     if (-not $etfs -or -not $efisys) { Die "etfsboot.com / efisys.bin not found in: $($dirs -join '; ')" }
+    # no "Press any key to boot from CD": without bootfix.bin the BIOS boot never waits (zero-touch, VMs, Ventoy)
+    Remove-Item "$Media\media\boot\bootfix.bin" -Force -EA SilentlyContinue
     if (Test-Path $iso) { Remove-Item $iso -Force }
     # BIOS + UEFI dual boot
     $log = & $adk.Oscdimg -m -o -u2 -udfver102 "-l$script:BuildId" "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" "$Media\media" $iso 2>&1

@@ -183,6 +183,17 @@
 </div>
 
 <!-- logs & maintenance -->
+<div class="sec-t">联网</div>
+<div class="card"><div class="d" id="links">—</div></div>
+
+<div class="sec-t">剧本</div>
+<div class="card">
+  <div class="d" id="pb-prog">还没跑过剧本</div>
+  <div id="pb-list"></div>
+  <pre class="mono" id="pb-log" hidden></pre>
+  <div class="btns"><button class="ghost sm" onclick="pbCancel()">停止剧本</button></div>
+</div>
+
 <div class="sec-t">维护</div>
 <div class="card">
   <details id="logbox">
@@ -385,7 +396,65 @@ $('s-proto').addEventListener('change',()=>{ $('s-proto').dataset.dirty='1'; pic
 $('s-tt').addEventListener('input',()=>pick(SEL));
 ['cf-token','cf-host'].forEach(id => $(id).addEventListener('input', () => { if ($('cf-out').classList.contains('err')) flash('cf-out',''); }));
 $('login-tok').addEventListener('keydown', e => { if (e.key==='Enter') login(); });
-load(); appSec(); setInterval(()=>{load(); appSec();}, 5000);
+// ---- AI-PE: uplinks, playbooks, live progress over the event stream (same stream as the Win32 panel)
+const KIND = {wired:'有线', wifi:'Wi-Fi', usb:'手机 USB 共享', other:'其他'};
+function esc(t){ return String(t??'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function showLinks(d){
+  const L = d.links||[];
+  $('links').innerHTML = (L.length ? L.map(l => `${KIND[l.kind]||l.kind} · ${esc(l.name)} · ${l.ipv4 ? esc(l.ipv4) : (l.up?'无地址':'未连接')}`).join('<br>') : '没有网络适配器')
+    + `<br>外网：${d.online ? '通' : '不通'}`;
+}
+function showProg(p){
+  if (!p) return;
+  const st = {ok:'完成', fail:'失败'}[p.state] || '进行中';
+  $('pb-prog').textContent = `${p.title}：第 ${p.step}/${p.steps} 步 ${p.pct}% ${st} — ${p.message}`;
+}
+async function pbLoad(){
+  let d; try { d = await api('/api/playbooks'); } catch(e){ return; }
+  if (!d || d.error) return;
+  showProg(d.progress);
+  if (d.log_tail) { $('pb-log').hidden=false; $('pb-log').textContent=d.log_tail; }
+  if ($('pb-list').dataset.done) return;
+  $('pb-list').dataset.done='1';
+  $('pb-list').innerHTML = d.playbooks.map(p => `<details><summary><b>${esc(p.title)}</b> <span class="hint">${esc(p.summary)}</span></summary>`
+    + p.params.map(x => `<div class="kv"><span class="k">${esc(x.label||x.name)}</span><input id="pb-${p.id}-${x.name}" value="${esc(x.default)}"></div>`).join('')
+    + `<div class="btns"><button onclick="pbRun('${p.id}','${p.danger}')">运行</button></div></details>`).join('');
+  window.PBS = d.playbooks;
+}
+async function pbRun(id, danger){
+  const p = (window.PBS||[]).find(x => x.id===id); const params = {};
+  p.params.forEach(x => { params[x.name] = $(`pb-${id}-${x.name}`).value; });
+  if (danger!=='safe' && !confirm(`${p.title}：${p.summary}\n\n${danger==='destroy'?'会清空数据，':''}确定运行？`)) return;
+  const r = await api('/api/playbook', {method:'POST', body: JSON.stringify({id, params})});
+  toast(r.status==='started' ? '已开始' : ('没开始：'+(r.error||'')));
+}
+async function pbCancel(){ await api('/api/playbook', {method:'POST', body: JSON.stringify({cancel:true})}); }
+async function stream(){
+  // fetch streaming (EventSource cannot send the Authorization header)
+  for (;;) {
+    try {
+      const r = await fetch(BASE+'/api/events', {headers: hdr()});
+      if (r.status!==200) { await new Promise(f => setTimeout(f, 5000)); continue; }
+      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const {value, done} = await rd.read(); if (done) break;
+        buf += dec.decode(value, {stream:true});
+        let i; while ((i = buf.indexOf('\n\n')) >= 0) {
+          const blk = buf.slice(0, i); buf = buf.slice(i+2);
+          const ev = (blk.match(/^event: (.*)$/m)||[])[1], data = (blk.match(/^data: (.*)$/m)||[])[1];
+          if (!data) continue;
+          const j = JSON.parse(data);
+          if (ev==='state') { showProg(j.playbook); }
+          else if (ev==='playbook') { showProg(j.v); pbLoad(); }
+          else if (ev==='net') { showLinks({links: j.v.links, online: j.v.online}); }
+        }
+      }
+    } catch(e) {}
+    await new Promise(f => setTimeout(f, 3000));
+  }
+}
+const _status0 = status; status = function(d){ _status0(d); showLinks(d); pbLoad(); };
+load(); appSec(); stream(); setInterval(()=>{load(); appSec();}, 5000);
 </script>
 </body>
 </html>

@@ -294,7 +294,7 @@ def main():
             for i, t in enumerate(tests):
                 params = {k: str(v).replace("{stick}", stick) for k, v in t.get("params", {}).items()}
                 if t.get("setup"):
-                    pe.sh(write_and_run(pe, t["setup"]))
+                    pe.sh(write_and_run(pe, t["setup"].replace("{stick}", stick)))
                 r = pe.confirmed("playbook_run", {"id": p["id"], "params": params})
                 if r.get("status") != "started":
                     oks.append(t.get("expect", "ok") != "ok"); notes.append(f"{t['name']}: not started {r}"); continue
@@ -308,7 +308,7 @@ def main():
                 got = "ok" if state == "ok" else "failed"
                 v_ok = True
                 if t.get("verify") and got == "ok":
-                    rc, vout = pe.sh(write_and_run(pe, t["verify"]))
+                    rc, vout = pe.sh(write_and_run(pe, t["verify"].replace("{stick}", stick)))
                     v_ok = rc == 0
                 ok = got == t.get("expect", "ok") and v_ok
                 oks.append(ok)

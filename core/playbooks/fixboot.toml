@@ -45,11 +45,9 @@ params = { win = "W:" }
 setup = '''
 (echo select disk 1& echo clean& echo convert mbr& echo create partition primary& echo format quick fs=ntfs label=T& echo assign letter=W& echo active) > X:\fx.txt
 diskpart /s X:\fx.txt || exit /b 1
-xcopy X:\Windows\Boot W:\Windows\Boot\ /e /i /q /h >nul || exit /b 1
-copy /y X:\Windows\System32\bootstr.dll W:\Windows\System32\ >nul
-for %%L in (en-US zh-CN) do if exist X:\Windows\System32\%%L\bootstr.dll.mui (mkdir W:\Windows\System32\%%L 2>nul & copy /y X:\Windows\System32\%%L\bootstr.dll.mui W:\Windows\System32\%%L\ >nul)
-mkdir W:\Windows\System32\config
-reg save HKLM\SYSTEM W:\Windows\System32\config\SYSTEM /y >nul
+rem a real (tiny) Windows from the install fixture: boot files, bootstr.dll + MUI, hives
+"X:\Program Files\ShellGatePE\7zip-full\7z.exe" e -tudf -y -oX:\fx "{stick}\shellgate\fixtures\aipe-test.iso" sources\install.wim >nul || exit /b 1
+dism /Apply-Image /ImageFile:X:\fx\install.wim /Index:1 /ApplyDir:W:\ >nul || exit /b 1
 '''
 verify = '''
 if not exist W:\Boot\BCD exit /b 1
@@ -63,11 +61,9 @@ params = { win = "W:" }
 setup = '''
 (echo select disk 1& echo clean& echo convert gpt& echo create partition efi size=100& echo format quick fs=fat32& echo create partition primary& echo format quick fs=ntfs label=T& echo assign letter=W) > X:\fx.txt
 diskpart /s X:\fx.txt || exit /b 1
-xcopy X:\Windows\Boot W:\Windows\Boot\ /e /i /q /h >nul || exit /b 1
-copy /y X:\Windows\System32\bootstr.dll W:\Windows\System32\ >nul
-for %%L in (en-US zh-CN) do if exist X:\Windows\System32\%%L\bootstr.dll.mui (mkdir W:\Windows\System32\%%L 2>nul & copy /y X:\Windows\System32\%%L\bootstr.dll.mui W:\Windows\System32\%%L\ >nul)
-mkdir W:\Windows\System32\config
-reg save HKLM\SYSTEM W:\Windows\System32\config\SYSTEM /y >nul
+rem a real (tiny) Windows from the install fixture: boot files, bootstr.dll + MUI, hives
+"X:\Program Files\ShellGatePE\7zip-full\7z.exe" e -tudf -y -oX:\fx "{stick}\shellgate\fixtures\aipe-test.iso" sources\install.wim >nul || exit /b 1
+dism /Apply-Image /ImageFile:X:\fx\install.wim /Index:1 /ApplyDir:W:\ >nul || exit /b 1
 '''
 verify = '''
 mountvol S: /S

@@ -135,7 +135,9 @@ def boot(a):
            "-drive", f"if=none,id=d2,format=vpc,file={os.path.join(a.disks, 'decoy.vhd')}", "-device", "ide-hd,drive=d2,bus=ahci.2",
            "-drive", f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={a.iso}", "-device", "ide-cd,drive=cd,bus=ahci.3,bootindex=0",
            "-nic", f"user,model=e1000,hostfwd=tcp:127.0.0.1:{PORT}-:8790",
-           "-device", "qemu-xhci", "-netdev", "user,id=u1,net=10.0.3.0/24", "-device", "usb-net,netdev=u1"]
+           # no usb-net at boot: F19 hot-plugs the first one, so WinPE has no driver set up for its
+           # VID/PID yet (a boot-time usb-net with the same IDs made PnP install the hot-plugged one by itself)
+           "-device", "qemu-xhci"]
     if a.firmware == "uefi":
         import shutil
         if win:
@@ -236,7 +238,7 @@ def main():
             except Exception as e:
                 phase = f"? ({e})"
             rec("F07", "wired" in kinds and kinds["wired"].get("ipv4"), f"phase={phase} links={[(l['kind'], l.get('ipv4')) for l in links]}")
-            if "usb" in kinds:
+            if "usb" in kinds:  # only after a hot-plug (F19); QEMU has no USB adapter at boot
                 rec("F08", kinds["usb"].get("ipv4"), f"usb={kinds.get('usb')}")
             else:
                 # QEMU's usb-net does not complete the RNDIS handshake with Windows' in-box driver
@@ -278,6 +280,8 @@ def main():
             # codes only: the instance paths of the new devices are not printed
             rec("F19", ok, f"fix ran={'yes' if fixed else 'no'} new devices codes={sorted(new.values())} usb links={len(usb)} with ipv4={sum(1 for l in usb if l.get('ipv4'))} "
                            f"log={[m[9:90] for m in tether][:4]}")
+            if any(l.get("ipv4") for l in usb):  # the hot-plugged adapter came up with an address: F08 proven too
+                rec("F08", True, f"hot-plugged usb={usb[0]}")
         guard("F19", f19)
 
         def f09():

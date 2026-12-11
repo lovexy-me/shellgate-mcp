@@ -453,7 +453,11 @@ if (-not $NoIso) {
     Remove-Item "$Media\media\boot\bootfix.bin" -Force -EA SilentlyContinue
     if (Test-Path $iso) { Remove-Item $iso -Force }
     # BIOS + UEFI dual boot
-    $log = & $adk.Oscdimg -m -o -u2 -udfver102 "-l$script:BuildId" "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" "$Media\media" $iso 2>&1
+    # oscdimg prints progress on stderr; under Windows PowerShell 5.1 with ErrorActionPreference=Stop a
+    # redirected native stderr line becomes a terminating error and kills oscdimg at "0% complete"
+    $eapOsc = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $log = & $adk.Oscdimg -m -o -u2 -udfver102 "-l$script:BuildId" "-bootdata:2#p0,e,b$etfs#pEF,e,b$efisys" "$Media\media" $iso 2>&1 | ForEach-Object { "$_" }
+    $ErrorActionPreference = $eapOsc
     if ($LASTEXITCODE -ne 0) {
         $log | Select-Object -Last 25 | ForEach-Object { Write-Host "  oscdimg: $_" }
         Die "oscdimg exit $LASTEXITCODE"

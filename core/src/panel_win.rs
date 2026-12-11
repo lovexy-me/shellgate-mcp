@@ -24,8 +24,18 @@ const B_CMD: usize = 121; const B_TOOLS: usize = 122; const B_REBOOT: usize = 12
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 fn set_text(h: isize, t: &str) {
-    let w = wide(&t.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let w = wide(&crate::panel_text::to_control(t));
     unsafe { SetWindowTextW(h as HWND, w.as_ptr()); }
+}
+/// Rewrite a control only when its text changes (a rewrite repaints it: the once-a-second flash).
+static SHOWN: Mutex<Option<crate::panel_text::TextCache>> = Mutex::new(None);
+fn update_text(h: isize, t: &str) -> bool {
+    let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(new) = g.get_or_insert_with(Default::default).changed(h, t) else { return false };
+    drop(g);
+    let w = wide(&new);
+    unsafe { SetWindowTextW(h as HWND, w.as_ptr()); }
+    true
 }
 fn get_text(h: isize) -> String {
     let mut b = vec![0u16; 1024];
@@ -115,7 +125,7 @@ unsafe fn run(s: Settings, rt: tokio::runtime::Handle) {
     let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: GetModuleHandleW(std::ptr::null()), lpszClassName: cls.as_ptr(),
         hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), hbrBackground: 16 as _, ..std::mem::zeroed() };
     RegisterClassW(&wc);
-    let w = CreateWindowExW(0, cls.as_ptr(), wide("ShellGate AI-PE 维护面板").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    let w = CreateWindowExW(0, cls.as_ptr(), wide("ShellGate AI-PE 维护面板").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
         0, 0, 1024, 740, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
     let f = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, wide("Microsoft YaHei").as_ptr());
     let font = if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f };
@@ -171,20 +181,19 @@ fn combo_fill(h: isize, items: &[String]) {
 static LAST_HW: Mutex<String> = Mutex::new(String::new());
 
 fn tick(u: &Ui) {
-    set_text(u.status, &status_text(&u.s));
-    set_text(u.prog, &progress_text());
+    update_text(u.status, &status_text(&u.s));
+    update_text(u.prog, &progress_text());
     let mut log = crate::playbook::log_tail(60);
     if log.is_empty() {
         log = crate::events::recent(30).into_iter().map(|(_, m)| m).collect::<Vec<_>>().join("\n");
     }
-    if get_text(u.log) != log.chars().take(1023).collect::<String>().trim() {
-        set_text(u.log, &log);
+    if update_text(u.log, &log) {
         unsafe { SendMessageW(u.log as HWND, 0x00B6, 0, 100000); }
     }
     let (t, disks, imgs) = HW_TEXT.lock().map(|h| h.clone()).unwrap_or_default();
     let mut last = LAST_HW.lock().unwrap_or_else(|e| e.into_inner());
     if !t.is_empty() && *last != t {
-        set_text(u.hw, &t);
+        update_text(u.hw, &t);
         combo_fill(u.disk, &disks);
         combo_fill(u.src, &imgs);
         *last = t;

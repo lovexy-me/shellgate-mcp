@@ -34,6 +34,8 @@ mod platform;
 mod svc_win;
 #[cfg(windows)]
 mod panel_win;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod panel_text;
 mod playbook;
 mod policy;
 mod redact;

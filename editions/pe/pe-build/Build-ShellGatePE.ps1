@@ -368,6 +368,8 @@ try {
         # WinPE has no WLAN stack: Wi-Fi drivers go into the image only on a WinRE base; otherwise they are
         # kept beside the ISO for the stick's shellgate\drivers (the install playbook injects them)
         if ($Base -ne 'winre') {
+            # a rebuild into the same -Out must not trip over the previous run's stick-drivers
+            Remove-Item (Join-Path $Out 'stick-drivers') -Recurse -Force -EA SilentlyContinue
             New-Item -ItemType Directory -Force (Join-Path $Out 'stick-drivers') | Out-Null
             Get-ChildItem (Join-Path $DrvStage 'pack') -Directory -Filter 'wifi-*' | Move-Item -Destination (Join-Path $Out 'stick-drivers') -Force
         }

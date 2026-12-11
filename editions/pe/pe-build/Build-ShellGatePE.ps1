@@ -72,7 +72,9 @@ function Get-File($Url, $Dest, $Sha256) {
     # SourceForge answers 403 to curl.exe on CI; Invoke-WebRequest works there
     $curl = if ($Url -match '://([^/]+\.)?sourceforge\.net/') { $null } else { Get-Command curl.exe -EA SilentlyContinue }
     # --retry-all-errors needs curl 7.71+; the curl.exe in Windows 10 20H2 (7.55) rejects it with exit 2
-    $retryAll = if ($curl -and ((& $curl.Source --help all 2>$null) -match '--retry-all-errors')) { @('--retry-all-errors') } else { @() }
+    # always an array: an `if` returning @('x') unrolls to the string 'x', and splatting a string hands
+    # curl one argument per character ("curl: option -: is unknown", PowerShell 7 on CI)
+    [string[]]$retryAll = @(if ($curl -and ((& $curl.Source --help all 2>$null) -match '--retry-all-errors')) { '--retry-all-errors' })
     $h = $null
     # Large files (virtio-win ISO, ~790 MB) were silently truncated by Invoke-WebRequest on CI runners:
     # use curl.exe with resume/retry when present, and re-download up to 3 times on a pinned-hash mismatch.

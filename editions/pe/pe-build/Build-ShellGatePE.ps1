@@ -71,6 +71,8 @@ function Get-File($Url, $Dest, $Sha256) {
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
     # SourceForge answers 403 to curl.exe on CI; Invoke-WebRequest works there
     $curl = if ($Url -match '://([^/]+\.)?sourceforge\.net/') { $null } else { Get-Command curl.exe -EA SilentlyContinue }
+    # --retry-all-errors needs curl 7.71+; the curl.exe in Windows 10 20H2 (7.55) rejects it with exit 2
+    $retryAll = if ($curl -and ((& $curl.Source --help all 2>$null) -match '--retry-all-errors')) { @('--retry-all-errors') } else { @() }
     $h = $null
     # Large files (virtio-win ISO, ~790 MB) were silently truncated by Invoke-WebRequest on CI runners:
     # use curl.exe with resume/retry when present, and re-download up to 3 times on a pinned-hash mismatch.
@@ -78,7 +80,7 @@ function Get-File($Url, $Dest, $Sha256) {
         Remove-Item $tmp -EA SilentlyContinue
         try {
             if ($curl) {
-                & $curl.Source -L --fail --silent --show-error --retry 5 --retry-delay 3 --retry-all-errors `
+                & $curl.Source -L --fail --silent --show-error --retry 5 --retry-delay 3 @retryAll `
                     -C - -A $ua -o $tmp $Url
                 if ($LASTEXITCODE) { throw "curl exit $LASTEXITCODE" }
             } else {

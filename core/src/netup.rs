@@ -152,6 +152,197 @@ async fn wifi_connect(s: &Settings) {
     crate::events::ev(format!("network: connecting Wi-Fi {} ({r})", s.wifi_ssid));
 }
 
+// ---------------------------------------------------------------- hot-plugged phone tethering (WinPE)
+// WinPE's PnP never installs a device plugged in after boot: a phone turned to USB tethering then sits
+// in Device Manager as "RNDIS" with problem 28 (no driver) although rndiscmp.inf / netrndis.inf are in
+// X:\Windows\INF. Each autonet round looks for such devices and `drvload`s the in-box INF once per
+// device instance. Logs carry the class / hardware ID only (never the instance path, which can hold
+// the phone's serial number).
+
+/// Which in-box driver a driverless USB function wants, from its compatible / hardware IDs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tether { Rndis, Ncm, Ecm }
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Tether {
+    pub fn name(&self) -> &'static str {
+        match self { Tether::Rndis => "RNDIS", Tether::Ncm => "CDC NCM", Tether::Ecm => "CDC ECM" }
+    }
+    /// In-box INFs to try, in order (only those present in <windir>\INF are run).
+    pub fn infs(&self) -> &'static [&'static str] {
+        match self { Tether::Rndis => &["rndiscmp.inf", "netrndis.inf"], Tether::Ncm | Tether::Ecm => &["usbncm.inf", "usbecm.inf"] }
+    }
+}
+
+/// PnP problem code "drivers for this device are not installed" (CM_PROB_FAILED_INSTALL).
+pub const PROB_NO_DRIVER: u32 = 28;
+
+/// The tethering kind and the ID that matched it. `USB\Class_02&SubClass_02` without `Prot_FF` is a
+/// modem (usbser), not RNDIS, so the protocol must match where it is listed.
+pub fn tether_kind(ids: &[String]) -> Option<(Tether, String)> {
+    const PATS: [(&str, Tether); 6] = [
+        ("USB\\CLASS_E0&SUBCLASS_01&PROT_03", Tether::Rndis), // wireless controller / RNDIS (Android)
+        ("USB\\CLASS_EF&SUBCLASS_04&PROT_01", Tether::Rndis), // misc / RNDIS over Ethernet
+        ("USB\\MS_COMP_RNDIS", Tether::Rndis),                // MS OS descriptor compatible ID
+        ("USB\\CLASS_02&SUBCLASS_02&PROT_FF", Tether::Rndis), // CDC ACM with vendor protocol = RNDIS
+        ("USB\\CLASS_02&SUBCLASS_0D", Tether::Ncm),
+        ("USB\\CLASS_02&SUBCLASS_06", Tether::Ecm),
+    ];
+    let norm: Vec<String> = ids.iter().map(|i| i.trim().to_ascii_uppercase()).collect();
+    for (pat, kind) in PATS {
+        if let Some(i) = norm.iter().position(|id| id.strip_prefix(pat).is_some_and(|rest| rest.is_empty() || rest.starts_with('&'))) {
+            return Some((kind, ids[i].trim().to_string()));
+        }
+    }
+    None
+}
+
+/// A device that may need a driver: its instance ID (kept in memory only), PnP problem code,
+/// hardware IDs and compatible IDs.
+#[derive(Clone, Debug, Default)]
+pub struct PnpDev { pub instance: String, pub problem: u32, pub hwids: Vec<String>, pub compat: Vec<String> }
+
+/// Devices to fix now: driverless (problem 28), tethering-shaped, not tried before. Returns
+/// (index into `devs`, kind, matched ID).
+pub fn tether_fixes(devs: &[PnpDev], tried: &std::collections::HashSet<String>) -> Vec<(usize, Tether, String)> {
+    devs.iter().enumerate()
+        .filter(|(_, d)| d.problem == PROB_NO_DRIVER && !d.instance.is_empty() && !tried.contains(&d.instance.to_ascii_uppercase()))
+        .filter_map(|(i, d)| tether_kind(&[d.compat.clone(), d.hwids.clone()].concat()).map(|(k, id)| (i, k, id)))
+        .collect()
+}
+
+/// The device's first hardware ID for logs (vendor / product / interface, no serial), capped.
+pub fn hwid_for_log(d: &PnpDev) -> String {
+    d.hwids.first().map(|h| h.chars().take(60).collect()).unwrap_or_else(|| "?".into())
+}
+
+/// REG_MULTI_SZ (UTF-16, NUL-separated, double-NUL ended) to strings.
+pub fn parse_multi_sz(b: &[u16]) -> Vec<String> {
+    b.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+#[cfg(windows)]
+mod pnp {
+    use super::{parse_multi_sz, PnpDev};
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+
+    fn prop(inst: u32, which: u32) -> Vec<String> {
+        let mut len: u32 = 0;
+        unsafe { CM_Get_DevNode_Registry_PropertyW(inst, which, std::ptr::null_mut(), std::ptr::null_mut(), &mut len, 0) };
+        if len == 0 { return vec![]; }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+        let mut l2 = (buf.len() * 2) as u32;
+        if unsafe { CM_Get_DevNode_Registry_PropertyW(inst, which, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut l2, 0) } != CR_SUCCESS { return vec![]; }
+        parse_multi_sz(&buf)
+    }
+
+    /// Problem code of a present device (0 = none), None when it is not present.
+    pub fn problem_of(instance: &str) -> Option<u32> {
+        let w = crate::platform::wide(instance);
+        let mut inst = 0u32;
+        if unsafe { CM_Locate_DevNodeW(&mut inst, w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS { return None; }
+        let (mut st, mut prob) = (0u32, 0u32);
+        if unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, inst, 0) } != CR_SUCCESS { return None; }
+        Some(if st & DN_HAS_PROBLEM != 0 { prob } else { 0 })
+    }
+
+    /// Present devices that have a problem, with their IDs.
+    pub fn problem_devices() -> Vec<PnpDev> {
+        let mut len = 0u32;
+        if unsafe { CM_Get_Device_ID_List_SizeW(&mut len, std::ptr::null(), 0) } != CR_SUCCESS || len == 0 { return vec![]; }
+        let mut buf = vec![0u16; len as usize + 2];
+        if unsafe { CM_Get_Device_ID_ListW(std::ptr::null(), buf.as_mut_ptr(), buf.len() as u32, 0) } != CR_SUCCESS { return vec![]; }
+        let mut out = vec![];
+        for id in parse_multi_sz(&buf) {
+            let w = crate::platform::wide(&id);
+            let mut inst = 0u32;
+            if unsafe { CM_Locate_DevNodeW(&mut inst, w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS { continue; } // not present
+            let (mut st, mut prob) = (0u32, 0u32);
+            if unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, inst, 0) } != CR_SUCCESS || st & DN_HAS_PROBLEM == 0 { continue; }
+            out.push(PnpDev { instance: id, problem: prob, hwids: prop(inst, CM_DRP_HARDWAREID), compat: prop(inst, CM_DRP_COMPATIBLEIDS) });
+        }
+        out
+    }
+
+    /// Ask PnP to look at the whole tree again (what "Scan for hardware changes" does).
+    pub fn rescan() -> bool {
+        let mut root = 0u32;
+        unsafe { CM_Locate_DevNodeW(&mut root, std::ptr::null(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+            && CM_Reenumerate_DevNode(root, CM_REENUMERATE_SYNCHRONOUS) == CR_SUCCESS }
+    }
+
+    /// newdev!UpdateDriverForPlugAndPlayDevicesW for `id` with `inf`, loaded at run time so a PE
+    /// without newdev.dll still starts. Returns a short result for the log.
+    pub fn force_inf(id: &str, inf: &str) -> String {
+        use windows_sys::Win32::Foundation::{GetLastError, BOOL};
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        type F = unsafe extern "system" fn(isize, *const u16, *const u16, u32, *mut BOOL) -> BOOL;
+        let lib = unsafe { LoadLibraryW(crate::platform::wide("newdev.dll").as_ptr()) };
+        if lib.is_null() { return "newdev.dll not available".into(); }
+        let Some(f) = (unsafe { GetProcAddress(lib, c"UpdateDriverForPlugAndPlayDevicesW".as_ptr().cast()) }) else { return "UpdateDriverForPlugAndPlayDevicesW not found".into() };
+        let f: F = unsafe { std::mem::transmute(f) };
+        let (wid, winf) = (crate::platform::wide(id), crate::platform::wide(inf));
+        let mut reboot: BOOL = 0;
+        if unsafe { f(0, wid.as_ptr(), winf.as_ptr(), 1 /* INSTALLFLAG_FORCE */, &mut reboot) } != 0 { "ok".into() } else { format!("error {}", unsafe { GetLastError() }) }
+    }
+}
+
+#[cfg(windows)]
+async fn run_out(exe: &str, args: &[&str]) -> String {
+    let Some(path) = crate::platform::which(exe) else { return format!("{exe} not found") };
+    let mut c = crate::platform::new_command(&path);
+    c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    match tokio::time::timeout(Duration::from_secs(90), c.output()).await {
+        Ok(Ok(o)) => {
+            let t = crate::platform::decode_output(&[o.stdout, o.stderr].concat()).split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("exit {:?}{}{}", o.status.code(), if t.is_empty() { "" } else { ": " }, t.chars().take(160).collect::<String>())
+        }
+        Ok(Err(e)) => format!("cannot run: {e}"),
+        Err(_) => "timed out".into(),
+    }
+}
+
+/// WinPE only: install the in-box driver for phones plugged in after boot. Returns true when it acted.
+#[cfg(windows)]
+async fn tether_drivers(s: &Settings, tried: &mut std::collections::HashSet<String>) -> bool {
+    if !crate::platform::is_winpe() { return false; }
+    let devs = tokio::task::spawn_blocking(pnp::problem_devices).await.unwrap_or_default();
+    let todo = tether_fixes(&devs, tried);
+    if todo.is_empty() { return false; }
+    let log = |m: String| { crate::net::pe_log(&s.state_dir, &m); crate::events::ev(format!("network: {m}")); };
+    let windir = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")).unwrap_or_else(|_| "X:\\Windows".into());
+    for (i, kind, id) in todo {
+        let d = &devs[i];
+        tried.insert(d.instance.to_ascii_uppercase());
+        let infs: Vec<String> = kind.infs().iter().map(|f| format!("{windir}\\INF\\{f}")).filter(|p| std::path::Path::new(p).is_file()).collect();
+        log(format!("USB tethering device {} ({} via {id}) has no driver (code 28)", hwid_for_log(d), kind.name()));
+        if infs.is_empty() {
+            log(format!("no in-box {} driver INF in {windir}\\INF; add one to the stick's drivers", kind.name()));
+            continue;
+        }
+        for inf in &infs {
+            log(format!("drvload {inf} -> {}", run_out("drvload", &[inf]).await));
+        }
+        let inst = d.instance.clone();
+        let mut prob = tokio::task::spawn_blocking(move || { pnp::rescan(); std::thread::sleep(Duration::from_secs(3)); pnp::problem_of(&inst) }).await.ok().flatten();
+        if prob == Some(PROB_NO_DRIVER) {
+            let (id2, inf0, inst) = (id.clone(), infs[0].clone(), d.instance.clone());
+            let r = tokio::task::spawn_blocking(move || { let r = pnp::force_inf(&id2, &inf0); pnp::rescan(); std::thread::sleep(Duration::from_secs(3)); (r, pnp::problem_of(&inst)) }).await.unwrap_or_default();
+            log(format!("still no driver after drvload; UpdateDriverForPlugAndPlayDevices({id}) -> {}", r.0));
+            prob = r.1;
+        }
+        log(match prob {
+            Some(0) => format!("{} driver installed for {}", kind.name(), hwid_for_log(d)),
+            Some(p) => format!("{} after driver install: device problem code {p}", hwid_for_log(d)),
+            None => format!("{} is gone (unplugged?)", hwid_for_log(d)),
+        });
+    }
+    let ls = tokio::task::spawn_blocking(links).await.unwrap_or_default();
+    let usb: Vec<&Link> = ls.iter().filter(|l| l.kind == "usb").collect();
+    log(format!("links re-read: {} USB tethering adapter(s), {} with an address", usb.len(), usb.iter().filter(|l| l.ipv4.is_some()).count()));
+    true
+}
+
 // ---------------------------------------------------------------- state machine
 // Online(kind) while a usable uplink reaches the internet; otherwise one round of
 // TryWired -> TryWifi (saved/configured networks) -> TryUsb (RNDIS), then Wait with a growing pause
@@ -199,7 +390,12 @@ pub async fn autonet(s: Settings) {
     let mut ph = Phase::Probe;
     let mut rounds: u32 = 0;
     let mut last = String::new();
+    #[cfg(windows)]
+    let mut tried = std::collections::HashSet::new();
     loop {
+        // a phone plugged in after boot gets no driver from WinPE's PnP: install it before looking at links
+        #[cfg(windows)]
+        tether_drivers(&s, &mut tried).await;
         let (ls, on) = tokio::task::spawn_blocking(|| (links(), online())).await.unwrap_or_default();
         let (next, act, mut wait) = step(&ph, &ls, on, wifi_known);
         match (&ph, &next) {
@@ -282,5 +478,55 @@ mod tests {
         ];
         assert_eq!(summary(&l, true), "usb:192.168.42.2 | internet ok");
         assert_eq!(summary(&l[1..], false), "no uplink | internet down");
+    }
+
+    #[test]
+    fn tether_ids() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // the real phone from the bug report (Xiaomi, USB tethering)
+        let phone = v(&["USB\\Class_e0&SubClass_01&Prot_03", "USB\\Class_e0&SubClass_01", "USB\\Class_e0"]);
+        assert_eq!(tether_kind(&phone), Some((Tether::Rndis, "USB\\Class_e0&SubClass_01&Prot_03".into())));
+        assert_eq!(tether_kind(&v(&["USB\\Class_EF&SubClass_04&Prot_01"])).unwrap().0, Tether::Rndis);
+        assert_eq!(tether_kind(&v(&["USB\\MS_COMP_RNDIS"])).unwrap().0, Tether::Rndis);
+        assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_02&Prot_FF"])).unwrap().0, Tether::Rndis);
+        assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_0D&Prot_00", "USB\\Class_02"])).unwrap().0, Tether::Ncm);
+        assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_06"])).unwrap().0, Tether::Ecm);
+        // RNDIS wins over ECM when a function lists both
+        assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_06", "USB\\MS_COMP_RNDIS"])).unwrap().0, Tether::Rndis);
+        // not tethering: a CDC ACM modem, a mass-storage stick, a near miss on the subclass, the bare class
+        assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_02&Prot_01", "USB\\Class_02&SubClass_02"])), None);
+        assert_eq!(tether_kind(&v(&["USB\\Class_08&SubClass_06&Prot_50"])), None);
+        assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_060"])), None);
+        assert_eq!(tether_kind(&v(&["USB\\Class_e0"])), None);
+        assert_eq!(tether_kind(&[]), None);
+        assert_eq!(Tether::Rndis.infs(), &["rndiscmp.inf", "netrndis.inf"]);
+    }
+
+    #[test]
+    fn tether_fix_once_per_instance() {
+        let dev = |inst: &str, prob: u32, compat: &[&str]| PnpDev { instance: inst.into(), problem: prob,
+            hwids: vec!["USB\\VID_2717&PID_FF88&MI_00".into()], compat: compat.iter().map(|s| s.to_string()).collect() };
+        let devs = vec![
+            dev("USB\\VID_2717&PID_FF88&MI_00\\7&1&0&0000", 28, &["USB\\Class_e0&SubClass_01&Prot_03"]),
+            dev("USB\\VID_2717&PID_FF88&MI_01\\7&1&0&0001", 28, &["USB\\Class_ff&SubClass_42&Prot_01"]), // adb interface
+            dev("USB\\VID_0525&PID_A4A2\\1", 10, &["USB\\Class_02&SubClass_06"]),                         // has a driver, failed to start
+            dev("", 28, &["USB\\MS_COMP_RNDIS"]),
+        ];
+        let mut tried = std::collections::HashSet::new();
+        let f = tether_fixes(&devs, &tried);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].0, f[0].1), (0, Tether::Rndis));
+        tried.insert(devs[0].instance.to_ascii_uppercase());
+        assert!(tether_fixes(&devs, &tried).is_empty());
+        // the log line carries the hardware ID, never the instance path (it can hold the serial)
+        assert_eq!(hwid_for_log(&devs[0]), "USB\\VID_2717&PID_FF88&MI_00");
+        assert!(!hwid_for_log(&devs[0]).contains("7&1"));
+    }
+
+    #[test]
+    fn multi_sz() {
+        let w: Vec<u16> = "A\0BC\0\0".encode_utf16().collect();
+        assert_eq!(parse_multi_sz(&w), vec!["A".to_string(), "BC".to_string()]);
+        assert!(parse_multi_sz(&[0, 0]).is_empty());
     }
 }

@@ -21,6 +21,7 @@ FEATURES = [
     ("F06", 1, "cloudflared 不成为孤儿（11-12 缺陷 1-B）", "结束服务子进程后由守护进程重启，cloudflared 始终至多 1 个"),
     ("F07", 1, "网络状态机：有线自动联网", "状态 net 进入 online:wired，链路里有 wired 且有地址"),
     ("F08", 1, "网络状态机：手机 USB 共享（RNDIS）识别", "QEMU usb-net 识别为 usb 链路并拿到地址"),
+    ("F19", 1, "手机开机后再插入 USB 共享（热插拔 RNDIS）自动装驱动", "QMP device_add usb-net 后：新设备不再是错误码 28（无驱动）；记录修复是否运行（drvload）和有没有拿到地址"),
     ("F09", 1, "事件流 SSE", "GET /admin/api/events 先给 state，再收到新事件"),
     ("F10", 1, "网页面板（局域网）", "/admin/ 返回 200，api/status 无令牌 401、有令牌 200，含 links"),
     ("F11", 1, "管理页登录与轮询无竞态（11-12 缺陷 3-A）", "admin.html：迟到的 401 不清掉新登录的令牌（静态检查 _tok 比对）"),
@@ -243,6 +244,41 @@ def main():
                 res["F08"] = (None, "QEMU 的 usb-net 和 Windows RNDIS 驱动握手失败；分类逻辑有单元测试，联网需真机测")
                 print("[HW] F08 needs real hardware", flush=True)
         guard("F07", f07_08)
+
+        def pnp_codes():
+            # {PNPDeviceID: ConfigManagerErrorCode} for QEMU's usb-net (VID 0525); wmic /value prints keys alphabetically
+            rc, out = pe.sh("wmic path Win32_PnPEntity get ConfigManagerErrorCode,PNPDeviceID /value", 120)
+            d, code = {}, None
+            for l in out.splitlines():
+                l = l.strip()
+                if l.startswith("ConfigManagerErrorCode="):
+                    code = l.split("=", 1)[1]
+                elif l.startswith("PNPDeviceID=") and "VID_0525" in l.upper():
+                    d[l.split("=", 1)[1]] = code
+            return d
+
+        def f19():
+            # hot-plug a second phone-like adapter after boot: WinPE's PnP leaves it at code 28 unless
+            # autonet's tethering fix drvloads rndiscmp.inf (the bug from the real machine)
+            before = pnp_codes()
+            qmp("netdev_add", {"type": "user", "id": "u2", "net": "10.0.4.0/24"})
+            qmp("device_add", {"driver": "usb-net", "id": "hp1", "netdev": "u2", "serial": "hotplug2"})
+            new, t1 = {}, time.time()
+            while time.time() - t1 < 150:
+                time.sleep(15)
+                new = {k: v for k, v in pnp_codes().items() if k not in before}
+                if new and all(v not in ("28", None) for v in new.values()):
+                    break
+            st, s = pe.http("GET", "/admin/api/status")
+            evs = [e.get("m", "") for e in (s or {}).get("events", [])]
+            tether = [m for m in evs if "tethering" in m or "drvload" in m or "driver installed" in m]
+            usb = [l for l in (s or {}).get("links", []) if l.get("kind") == "usb"]
+            ok = bool(new) and all(v not in ("28", None) for v in new.values())
+            fixed = any("drvload" in m for m in tether)  # no: PnP installed it by itself, the fix was not needed here
+            # codes only: the instance paths of the new devices are not printed
+            rec("F19", ok, f"fix ran={'yes' if fixed else 'no'} new devices codes={sorted(new.values())} usb links={len(usb)} with ipv4={sum(1 for l in usb if l.get('ipv4'))} "
+                           f"log={[m[9:90] for m in tether][:4]}")
+        guard("F19", f19)
 
         def f09():
             import http.client

@@ -323,7 +323,7 @@ pub fn pe_net_plan(is_pe: bool, net: NetMode, enabled: bool, has_ip: bool) -> (b
 }
 
 /// One line to stderr and to `<state_dir>/pe-network.log`.
-fn pe_log(state_dir: &str, msg: &str) {
+pub(crate) fn pe_log(state_dir: &str, msg: &str) {
     eprintln!("winpe: {msg}");
     if state_dir.is_empty() {
         return;

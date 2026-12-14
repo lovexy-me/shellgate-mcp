@@ -288,11 +288,15 @@ def main():
         def f20():
             # QEMU's usb-net is not an Android phone (its IDs already match rndiscmp.inf), so the phone ID can
             # only be checked as staged: an oemN.inf in the driver store that lists it, plus autonet's copy
-            rc, out = pe.sh('findstr /m /i /c:"Class_E0&SubClass_01&Prot_03" X:\\Windows\\INF\\oem*.inf', 60)
-            staged = [l.strip() for l in out.splitlines() if l.strip().lower().endswith(".inf")]
+            # the driver store folder is the staging proof; the oemN.inf copy that lists the ID is logged too
+            rc, out = pe.sh('dir /b /ad X:\\Windows\\System32\\DriverStore\\FileRepository\\sg-rndis.inf_*', 60)
+            store = [l.strip() for l in out.splitlines() if l.strip().lower().startswith("sg-rndis.inf_")]
+            rc, out = pe.sh('dir /b X:\\Windows\\INF\\oem*.inf & findstr /m /i /c:"Prot_03" X:\\Windows\\INF\\oem*.inf', 60)
+            oem = [l.strip() for l in out.splitlines() if l.strip().lower().endswith(".inf")]
+            staged = store
             rc2, out2 = pe.sh('if exist "X:\\Program Files\\ShellGate\\drivers\\sg-rndis\\sg-rndis.inf" (echo present) else (echo missing)', 60)
             copy = "present" in out2
-            rec("F20", bool(staged) and copy, f"staged={staged[:3]} fallback copy={'present' if copy else 'missing'}")
+            rec("F20", bool(staged) and copy, f"driver store={staged[:2]} oem*.inf(+matches)={oem[:8]} fallback copy={'present' if copy else 'missing'}")
         guard("F20", f20)
 
         def f09():

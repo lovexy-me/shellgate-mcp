@@ -392,6 +392,9 @@ try {
     Say "注入驱动 $sgRndis"
     & $Dism /Image:$Mount /Add-Driver /Driver:"$sgRndis\sg-rndis.inf" /ForceUnsigned | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sg-rndis.inf 未能注入 (dism $LASTEXITCODE)" }
+    $staged = (& $Dism /Image:$Mount /Get-Drivers /Format:Table) -match 'sg-rndis'
+    if (-not $staged) { throw "sg-rndis.inf 不在镜像的驱动列表里" }
+    Say "  已暂存：$((($staged | Select-Object -First 1) -replace '\s+', ' ').Trim())"
     $sgDrv = Join-Path $Mount 'Program Files\ShellGate\drivers\sg-rndis'
     New-Item -ItemType Directory -Force -Path $sgDrv | Out-Null
     Copy-Item "$sgRndis\sg-rndis.inf" $sgDrv -Force

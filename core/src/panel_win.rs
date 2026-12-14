@@ -9,7 +9,30 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Settings;
-use crate::panel_text::{place, Slot};
+use crate::panel_text::{fit, font_px, place_fit, Slot};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+/// Scroll offset of the panel's canvas (only when even the smallest scale does not fit the screen).
+static SCROLL_X: AtomicI32 = AtomicI32::new(0);
+static SCROLL_Y: AtomicI32 = AtomicI32::new(0);
+static LAYING_OUT: AtomicBool = AtomicBool::new(false);
+/// The font in use: (pixel height, HFONT). Rebuilt when the scale changes.
+static FONT: Mutex<(i32, isize)> = Mutex::new((0, 0));
+
+fn make_font(px: i32) -> isize {
+    unsafe {
+        let f = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, wide("Microsoft YaHei").as_ptr());
+        if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as isize } else { f as isize }
+    }
+}
+
+/// The desktop's work area (the screen less any taskbar), for a first window that is never bigger.
+fn work_area() -> (i32, i32, i32, i32) {
+    let mut r: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut core::ffi::c_void, 0) } != 0;
+    if ok && r.right > r.left && r.bottom > r.top { (r.left, r.top, r.right - r.left, r.bottom - r.top) }
+    else { (0, 0, unsafe { GetSystemMetrics(SM_CXSCREEN) }, unsafe { GetSystemMetrics(SM_CYSCREEN) }) }
+}
 
 struct Ui {
     s: Settings,
@@ -137,17 +160,21 @@ unsafe fn run(s: Settings, rt: tokio::runtime::Handle) {
     let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: GetModuleHandleW(std::ptr::null()), lpszClassName: cls.as_ptr(),
         hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), hbrBackground: 16 as _, ..std::mem::zeroed() };
     RegisterClassW(&wc);
-    let w = CreateWindowExW(0, cls.as_ptr(), wide("ShellGate AI-PE 维护面板").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
-        0, 0, 1024, 740, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
-    let f = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, wide("Microsoft YaHei").as_ptr());
-    let font = if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f };
+    // never larger than the work area (an 800x600 Basic Display screen cut the old 1024x740 window off)
+    let (wx, wy, ww, wh) = work_area();
+    let w = CreateWindowExW(0, cls.as_ptr(), wide("ShellGate AI-PE 维护面板").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL | WS_HSCROLL,
+        wx, wy, ww.min(1024), wh.min(740), std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+    let (cw, ch) = client_size(w);
+    let f0 = fit(cw, ch);
+    let fpx = font_px(f0.scale);
+    let font = make_font(fpx) as HFONT;
+    if let Ok(mut g) = FONT.lock() { *g = (fpx, font as isize); }
     let st = WS_BORDER as u32;
     // read-only, word-wrapped, scrollable text (no ES_AUTOHSCROLL: long lines wrap instead of being cut)
     let ro = (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_BORDER;
     let mut slots: Vec<(isize, Slot)> = vec![];
-    let (cw, ch) = client_size(w);
     let mut add = |class: &str, text: &str, style: u32, slot: Slot, id: usize| -> isize {
-        let r = place(slot, cw, ch);
+        let r = place_fit(slot, &f0);
         let h = if class == "COMBOBOX" { r.h + 240 } else { r.h };
         let hw = ctl(w, class, text, style, r.x, r.y, r.w, h, id, font);
         slots.push((hw, slot));
@@ -195,15 +222,56 @@ fn client_size(w: HWND) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-/// Re-place every control for the current client size (WM_SIZE), redrawing once at the end.
+/// Set one scroll bar's range and page; returns the clamped position.
+fn set_bar(w: HWND, bar: i32, canvas: i32, page: i32, pos: i32) -> i32 {
+    let pos = pos.clamp(0, (canvas - page).max(0));
+    unsafe {
+        let mut si: SCROLLINFO = std::mem::zeroed();
+        si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = 0;
+        si.nMax = if canvas > page { canvas - 1 } else { 0 };
+        si.nPage = if canvas > page { page as u32 } else { 0 };
+        si.nPos = pos;
+        windows_sys::Win32::UI::Controls::SetScrollInfo(w, bar, &si, 1);
+    }
+    pos
+}
+
+/// Re-place every control for the current client size (WM_SIZE, scrolling, display changes): shrink
+/// fonts and spacing to fit, down to MIN_SCALE, then scroll the rest. Redraws once at the end.
 fn relayout(w: HWND) {
     let Some(u) = UI.get() else { return };
-    let (cw, ch) = client_size(w);
-    if cw <= 0 || ch <= 0 { return; } // minimised
+    if LAYING_OUT.swap(true, Ordering::SeqCst) { return; }
+    // showing or hiding a scroll bar changes the client size: settle it in a second pass
+    let mut f = fit(1, 1);
+    let (mut cw, mut ch) = (0, 0);
+    for _ in 0..3 {
+        let (a, b) = client_size(w);
+        if a <= 0 || b <= 0 { LAYING_OUT.store(false, Ordering::SeqCst); return; } // minimised
+        if (a, b) == (cw, ch) { break; }
+        (cw, ch) = (a, b);
+        f = fit(cw, ch);
+        SCROLL_X.store(set_bar(w, SB_HORZ as i32, f.canvas_w, cw, SCROLL_X.load(Ordering::Relaxed)), Ordering::Relaxed);
+        SCROLL_Y.store(set_bar(w, SB_VERT as i32, f.canvas_h, ch, SCROLL_Y.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+    let (sx, sy) = (SCROLL_X.load(Ordering::Relaxed), SCROLL_Y.load(Ordering::Relaxed));
+    // a new scale gets a new font for every control
+    let px = font_px(f.scale);
+    let new_font = {
+        let mut g = FONT.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != px { let old = g.1; *g = (px, make_font(px)); Some((g.1, old)) } else { None }
+    };
     unsafe {
+        if let Some((nf, old)) = new_font {
+            for &(h, _) in &u.slots { SendMessageW(h as HWND, WM_SETFONT, nf as usize, 0); }
+            if old != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(old as _); }
+        }
         let mut dwp = BeginDeferWindowPos(u.slots.len() as i32);
         for &(h, slot) in &u.slots {
-            let r = place(slot, cw, ch);
+            let mut r = place_fit(slot, &f);
+            r.x -= sx;
+            r.y -= sy;
             let hh = if is_combo(h, u) { r.h + 240 } else { r.h };
             if !dwp.is_null() { dwp = DeferWindowPos(dwp, h as HWND, std::ptr::null_mut(), r.x, r.y, r.w, hh, SWP_NOZORDER | SWP_NOACTIVATE); }
             else { MoveWindow(h as HWND, r.x, r.y, r.w, hh, 0); }
@@ -211,6 +279,32 @@ fn relayout(w: HWND) {
         if !dwp.is_null() { EndDeferWindowPos(dwp); }
         windows_sys::Win32::Graphics::Gdi::InvalidateRect(w, std::ptr::null(), 1);
     }
+    LAYING_OUT.store(false, Ordering::SeqCst);
+}
+
+/// WM_HSCROLL / WM_VSCROLL / wheel on the panel itself: move the canvas.
+fn scroll(w: HWND, bar: i32, code: u32, wheel: i32) {
+    let a = if bar == SB_HORZ as i32 { &SCROLL_X } else { &SCROLL_Y };
+    let mut si: SCROLLINFO = unsafe { std::mem::zeroed() };
+    si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+    si.fMask = SIF_ALL;
+    if unsafe { GetScrollInfo(w, bar, &mut si) } == 0 || si.nPage == 0 { return; }
+    let line = 40;
+    let page = si.nPage as i32;
+    let pos = if wheel != 0 { si.nPos - wheel * line } else {
+        match code as i32 {
+            x if x == SB_LINEUP as i32 => si.nPos - line,
+            x if x == SB_LINEDOWN as i32 => si.nPos + line,
+            x if x == SB_PAGEUP as i32 => si.nPos - page,
+            x if x == SB_PAGEDOWN as i32 => si.nPos + page,
+            x if x == SB_THUMBTRACK as i32 || x == SB_THUMBPOSITION as i32 => si.nTrackPos,
+            x if x == SB_TOP as i32 => 0,
+            x if x == SB_BOTTOM as i32 => si.nMax,
+            _ => return,
+        }
+    };
+    a.store(pos.clamp(0, (si.nMax + 1 - page).max(0)), Ordering::Relaxed);
+    relayout(w);
 }
 fn is_combo(h: isize, u: &Ui) -> bool { h == u.src || h == u.disk }
 
@@ -259,7 +353,7 @@ fn tick(u: &Ui) {
     let key = format!("{}\u{1}{}\u{1}{}", hi.text, hi.disks.join("\u{2}"), hi.images.join("\u{2}"));
     if *last != key {
         update_text(u.hw, &hi.text);
-        combo_fill(u.disk, &hi.disks, false);
+        combo_fill(u.disk, &hi.disks, true); // first non-USB disk (user's choice 2026-12-14)
         combo_fill(u.src, &hi.images, hi.preselect);
         *last = key;
     }
@@ -298,11 +392,21 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_TIMER => { tick(u); 0 }
         WM_SIZE => { relayout(w); 0 }
+        WM_VSCROLL => { scroll(w, SB_VERT as i32, (wp & 0xffff) as u32, 0); 0 }
+        WM_HSCROLL => { scroll(w, SB_HORZ as i32, (wp & 0xffff) as u32, 0); 0 }
+        WM_MOUSEWHEEL => { scroll(w, SB_VERT as i32, 0, ((wp >> 16) as u16 as i16 as i32) / 120); 0 }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            // a new resolution (or work area): stay maximised and fit it
+            if IsZoomed(w) != 0 { ShowWindow(w, SW_MAXIMIZE); }
+            relayout(w);
+            DefWindowProcW(w, msg, wp, lp)
+        }
         WM_GETMINMAXINFO => {
             // keep the client area at least the layout's minimum (plus the frame)
             let mi = &mut *(lp as *mut MINMAXINFO);
-            mi.ptMinTrackSize.x = crate::panel_text::MIN_CW + 20;
-            mi.ptMinTrackSize.y = crate::panel_text::MIN_CH + 40;
+            // small enough for any screen: the panel shrinks, then scrolls
+            mi.ptMinTrackSize.x = 480;
+            mi.ptMinTrackSize.y = 360;
             0
         }
         WM_CLOSE => { if ask("关闭面板？（关掉后在命令行运行 shellgate --panel 可重新打开）") { DestroyWindow(w); } 0 }

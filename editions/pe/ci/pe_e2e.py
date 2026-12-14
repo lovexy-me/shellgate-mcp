@@ -23,6 +23,9 @@ FEATURES = [
     ("F08", 1, "网络状态机：手机 USB 共享（RNDIS）识别", "QEMU usb-net 识别为 usb 链路并拿到地址"),
     ("F19", 1, "手机开机后再插入 USB 共享（热插拔 RNDIS）自动装驱动", "QMP device_add usb-net 后：新设备不再是错误码 28（无驱动）；记录修复是否运行（drvload）和有没有拿到地址"),
     ("F20", 1, "安卓 USB 共享驱动（Class_E0&SubClass_01&Prot_03）已暂存", "镜像里有 oem*.inf 列出 USB\\Class_E0&SubClass_01&Prot_03（sg-rndis.inf，DISM 注入），且 Program Files\\ShellGate\\drivers\\sg-rndis\\sg-rndis.inf 存在（autonet 回退用）"),
+    ("F21", 1, "BCD highestmode：启动管理器用固件最高显示模式", "bcdedit /enum {current} 有 highestmode Yes；记录当前分辨率（UEFI 应高于旧版的 1024x768）"),
+    ("F22", 1, "面板不依赖分辨率（800x600 / 1024x768 / 1920x1080）", "--display 切到每种分辨率（基本显示驱动能切的）后截图；面板窗口在屏幕内，所有控件在窗口客户区内或可滚动到"),
+    ("F23", 1, "局域网 /admin/ 手机可用", "无头 Chrome 以手机尺寸（390x844，触屏）登录 /admin/：状态区有内容，页面没有横向溢出；截图写进日志"),
     ("F09", 1, "事件流 SSE", "GET /admin/api/events 先给 state，再收到新事件"),
     ("F10", 1, "网页面板（局域网）", "/admin/ 返回 200，api/status 无令牌 401、有令牌 200，含 links"),
     ("F11", 1, "管理页登录与轮询无竞态（11-12 缺陷 3-A）", "admin.html：迟到的 401 不清掉新登录的令牌（静态检查 _tok 比对）"),
@@ -299,6 +302,65 @@ def main():
             rec("F20", bool(staged) and copy, f"driver store={staged[:2]} oem*.inf(+matches)={oem[:8]} fallback copy={'present' if copy else 'missing'}")
         guard("F20", f20)
 
+        def cur_res():
+            rc, out = pe.sh("wmic path Win32_VideoController get CurrentHorizontalResolution,CurrentVerticalResolution /value", 60)
+            v = dict(l.strip().split("=", 1) for l in out.splitlines() if "=" in l and l.strip().split("=", 1)[1].strip())
+            try:
+                return int(v.get("CurrentHorizontalResolution", 0)), int(v.get("CurrentVerticalResolution", 0))
+            except ValueError:
+                return 0, 0
+
+        def f21():
+            rc, out = pe.sh("bcdedit /enum {current}", 60)
+            hm = any(l.strip().lower().startswith("highestmode") and ("yes" in l.lower() or "是" in l) for l in out.splitlines())
+            w, h = cur_res()
+            # BIOS boots also run `shellgate --display max` from shellgate-pe.cmd; UEFI GOP modes are fixed after
+            # boot, so there the resolution is the one Boot Manager picked (1024x768 before highestmode)
+            ok = hm and (a.firmware == "bios" or w * h > 1024 * 768)
+            rec("F21", ok, f"highestmode={'Yes' if hm else 'missing'} resolution={w}x{h} firmware={a.firmware}")
+        guard("F21", f21)
+
+        def f22():
+            exe = r"X:\Windows\System32\shellgate.exe"
+            rc, modes = pe.sh(f'"{exe}" --display list', 60)
+            avail = {l.strip().rsplit("x", 1)[0] for l in modes.splitlines() if l.strip().count("x") == 2}
+            notes, bad = [], []
+            for target in ["800x600", "1024x768", "1920x1080"]:
+                if target not in avail:
+                    notes.append(f"{target}: not offered")
+                    continue
+                rc, o = pe.sh(f'"{exe}" --display {target}', 60)
+                time.sleep(6)
+                w, h = cur_res()
+                ws = pe.tool("desktop_windows", {"action": "list"}).get("windows", [])
+                panel = [x for x in ws if "ShellGate AI-PE" in x.get("title", "")]
+                png = shot(a, f"panel-{a.firmware}-{target}")
+                dump_for_log(a, png)
+                if f"{w}x{h}" != target:
+                    notes.append(f"{target}: switch failed ({o.strip()[:80]}) now {w}x{h}")
+                    continue
+                if not panel:
+                    bad.append(f"{target}: no panel window"); continue
+                x, y, pw, ph = panel[0].get("rect", [0, 0, 0, 0])
+                # a maximised window's frame hangs a few pixels past the screen edge
+                inside = x >= -16 and y >= -16 and x + pw <= w + 16 and y + ph <= h + 16
+                (notes if inside else bad).append(f"{target}: panel {pw}x{ph}@{x},{y}")
+            if not any("panel" in n for n in notes) and not bad:
+                # the resolution cannot be switched here (UEFI GOP): check the panel at the boot resolution
+                w, h = cur_res()
+                ws = pe.tool("desktop_windows", {"action": "list"}).get("windows", [])
+                panel = [x for x in ws if "ShellGate AI-PE" in x.get("title", "")]
+                dump_for_log(a, shot(a, f"panel-{a.firmware}-{w}x{h}"))
+                if panel:
+                    x, y, pw, ph = panel[0].get("rect", [0, 0, 0, 0])
+                    inside = x >= -16 and y >= -16 and x + pw <= w + 16 and y + ph <= h + 16
+                    (notes if inside else bad).append(f"{w}x{h} (boot): panel {pw}x{ph}@{x},{y}")
+                else:
+                    bad.append(f"{w}x{h}: no panel window")
+            ok = not bad and any("panel" in n for n in notes)
+            rec("F22", ok, f"modes={len(avail)} " + "; ".join(bad + notes))
+        guard("F22", f22)
+
         def f09():
             import http.client
             c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
@@ -320,6 +382,56 @@ def main():
             st3, s = pe.http("GET", "/admin/api/status")
             rec("F10", st1 == 200 and st2 == 401 and st3 == 200 and "links" in (s or {}), f"{st1}/{st2}/{st3}")
         guard("F10", f10)
+
+        def f23():
+            # the remote way in is the web page, not the PE's own screen: check it on a phone-sized viewport
+            import shutil, tempfile
+            chrome = next((c for c in ["google-chrome", "chromium", "chromium-browser"] if shutil.which(c)), None)
+            try:
+                import websocket  # websocket-client
+            except ImportError:
+                websocket = None
+            if not chrome or not websocket:
+                rec("F23", False, f"chrome={chrome} websocket-client={'yes' if websocket else 'missing'}"); return
+            prof = tempfile.mkdtemp()
+            br = subprocess.Popen([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=9333",
+                                   f"--user-data-dir={prof}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                tabs = None
+                for _ in range(30):
+                    try:
+                        tabs = json.load(urllib.request.urlopen("http://127.0.0.1:9333/json", timeout=2)); break
+                    except Exception:
+                        time.sleep(1)
+                page = next(t for t in tabs if t.get("type") == "page")
+                ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=60)
+                seq = [0]
+                def cdp(method, **params):
+                    seq[0] += 1
+                    ws.send(json.dumps({"id": seq[0], "method": method, "params": params}))
+                    while True:
+                        m = json.loads(ws.recv())
+                        if m.get("id") == seq[0]:
+                            return m.get("result", {})
+                cdp("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=2, mobile=True)
+                cdp("Emulation.setTouchEmulationEnabled", enabled=True)
+                url = f"http://127.0.0.1:{PORT}/admin/"
+                cdp("Page.navigate", url=url); time.sleep(4)
+                # log in the way the page does (its token box stores the token in sessionStorage)
+                cdp("Runtime.evaluate", expression=f"sessionStorage.setItem('sgt', {json.dumps(token)}); location.reload()")
+                time.sleep(8)
+                m = cdp("Runtime.evaluate", returnByValue=True, expression="JSON.stringify({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, text: document.body.innerText.length, login: !!(document.getElementById('login-tok') && document.getElementById('login-tok').offsetParent)})")
+                v = json.loads(m.get("result", {}).get("value", "{}"))
+                shotb = cdp("Page.captureScreenshot", format="png").get("data", "")
+                png = os.path.join(a.out, f"admin-phone-{a.firmware}.png")
+                open(png, "wb").write(base64.b64decode(shotb))
+                dump_for_log(a, png)
+                ok = v.get("sw", 9999) <= v.get("cw", 0) + 2 and v.get("text", 0) > 200 and not v.get("login")
+                rec("F23", ok, f"viewport 390x844 mobile: scrollWidth={v.get('sw')} clientWidth={v.get('cw')} text={v.get('text')} login-box-visible={v.get('login')}")
+                ws.close()
+            finally:
+                br.kill()
+        guard("F23", f23)
 
         def f13():
             r = pe.tool("desktop_screenshot", {})

@@ -470,6 +470,19 @@ if (-not $NoIso) {
     if (-not $etfs -or -not $efisys) { Die "etfsboot.com / efisys.bin not found in: $($dirs -join '; ')" }
     # no "Press any key to boot from CD": without bootfix.bin the BIOS boot never waits (zero-touch, VMs, Ventoy)
     Remove-Item "$Media\media\boot\bootfix.bin" -Force -EA SilentlyContinue
+    # highestmode: Windows Boot Manager switches the firmware display (UEFI GOP / BIOS VBE) to its highest
+    # mode, and WinPE's Basic Display driver keeps that mode - a sharp screen on any PC with no GPU driver
+    # (field report 2026-12-14: an Intel iGPU without a driver sat at 800x600). Both BCD stores: BIOS
+    # boot reads \boot\BCD, UEFI boot \efi\microsoft\boot\BCD.
+    $bcdedit = Join-Path $env:SystemRoot 'System32\bcdedit.exe'
+    foreach ($bcd in @("$Media\media\boot\BCD", "$Media\media\efi\microsoft\boot\BCD")) {
+        if (-not (Test-Path $bcd)) { Die "BCD store missing: $bcd" }
+        $o = & $bcdedit /store $bcd /set '{default}' highestmode on 2>&1
+        if ($LASTEXITCODE -ne 0) { Die "bcdedit highestmode ($bcd): $o" }
+        $chk = (& $bcdedit /store $bcd /enum '{default}' 2>&1) -match '^highestmode\s+(Yes|是)'
+        if (-not $chk) { Die "bcdedit: highestmode not set in $bcd" }
+        Say "BCD highestmode on: $($bcd.Substring($Media.Length))"
+    }
     if (Test-Path $iso) { Remove-Item $iso -Force }
     # BIOS + UEFI dual boot
     # oscdimg prints progress on stderr; under Windows PowerShell 5.1 with ErrorActionPreference=Stop a

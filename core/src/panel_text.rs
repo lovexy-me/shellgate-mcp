@@ -79,6 +79,34 @@ pub fn place(slot: Slot, cw: i32, ch: i32) -> Rect {
     }
 }
 
+/// Smallest scale the panel shrinks to (font and spacing) before it scrolls instead.
+pub const MIN_SCALE: f32 = 0.72;
+
+/// How the panel fits a client area: the scale for fonts and spacing, the layout's own size in base
+/// units, and the drawn canvas in pixels. The canvas is larger than the client only when even
+/// `MIN_SCALE` does not fit; the window then scrolls (field report 2026-12-14: an 800x600 Basic
+/// Display screen cut off the disk box, the Wi-Fi fields and the bottom buttons).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit { pub scale: f32, pub base_w: i32, pub base_h: i32, pub canvas_w: i32, pub canvas_h: i32 }
+
+pub fn fit(cw: i32, ch: i32) -> Fit {
+    let (cw, ch) = (cw.max(1), ch.max(1));
+    let s = (cw as f32 / MIN_CW as f32).min(ch as f32 / MIN_CH as f32).clamp(MIN_SCALE, 1.0);
+    let base_w = ((cw as f32 / s) as i32).max(MIN_CW);
+    let base_h = ((ch as f32 / s) as i32).max(MIN_CH);
+    Fit { scale: s, base_w, base_h, canvas_w: ((base_w as f32 * s).round() as i32).max(cw), canvas_h: ((base_h as f32 * s).round() as i32).max(ch) }
+}
+
+/// `place` in pixels for a client area, shrunk by the fit's scale.
+pub fn place_fit(slot: Slot, f: &Fit) -> Rect {
+    let r = place(slot, f.base_w, f.base_h);
+    let k = |v: i32| (v as f32 * f.scale).round() as i32;
+    Rect { x: k(r.x), y: k(r.y), w: k(r.x + r.w) - k(r.x), h: k(r.y + r.h) - k(r.y) }
+}
+
+/// The panel font's height in pixels for a scale (15 px at full size).
+pub fn font_px(scale: f32) -> i32 { (15.0 * scale).round() as i32 }
+
 /// Whether a vertical scroll position shows the last line (then new log lines keep it at the bottom;
 /// otherwise the reader's place is kept).
 pub fn at_bottom(pos: i32, page: u32, max: i32) -> bool {
@@ -114,8 +142,8 @@ pub fn rank_images(items: &[(String, Option<String>)]) -> (Vec<String>, bool) {
 }
 
 /// Target disks for the install box from wmic's Index / Model / Size / InterfaceType columns. USB disks
-/// (the boot stick among them) are not offered, and nothing is preselected: the install playbook wipes
-/// the disk, so the user picks it (field report 2026-12-14: the box was empty or sat on disk 0).
+/// (the boot stick among them) are not offered; the panel preselects the first one listed (user's
+/// choice 2026-12-14; the install playbook still asks before it wipes it).
 pub fn disk_items(idx: &[String], model: &[String], size: &[String], iface: &[String]) -> Vec<String> {
     idx.iter().enumerate()
         .filter(|(i, _)| !iface.get(*i).is_some_and(|t| t.eq_ignore_ascii_case("USB")))
@@ -183,6 +211,31 @@ mod tests {
             let k = place(Slot::Key, cw, ch);
             assert_eq!(k.x + k.w, cw.max(MIN_CW) - 10);
         }
+    }
+
+    #[test]
+    fn small_screens_shrink_then_scroll() {
+        // 1024x768 maximised: full size, no scrolling
+        let f = fit(1024, 715);
+        assert_eq!(f.scale, 1.0);
+        assert_eq!((f.canvas_w, f.canvas_h), (1024, 715));
+        // 800x600 Basic Display, maximised (client about 800x570): shrinks, everything inside the client
+        for (cw, ch) in [(800, 570), (784, 553), (800, 600)] {
+            let f = fit(cw, ch);
+            assert!(f.scale < 1.0 && f.scale >= MIN_SCALE, "{f:?}");
+            assert_eq!((f.canvas_w, f.canvas_h), (cw, ch), "no scrolling at {cw}x{ch}: {f:?}");
+            for slot in [Slot::Disk, Slot::Key, Slot::WifiBtn, Slot::Tool(3), Slot::Status, Slot::Log] {
+                let r = place_fit(slot, &f);
+                assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= cw && r.y + r.h <= ch, "{slot:?} {r:?} outside {cw}x{ch}");
+            }
+            assert!(font_px(f.scale) >= 11);
+        }
+        // 640x480: at the minimum scale and the canvas scrolls
+        let f = fit(640, 450);
+        assert_eq!(f.scale, MIN_SCALE);
+        assert!(f.canvas_w > 640 && f.canvas_h >= 450, "{f:?}");
+        let r = place_fit(Slot::Tool(3), &f);
+        assert!(r.x + r.w <= f.canvas_w && r.y + r.h <= f.canvas_h);
     }
 
     #[test]

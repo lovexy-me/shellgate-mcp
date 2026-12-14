@@ -73,7 +73,9 @@ fn refresh_hardware() {
     let all: Vec<String> = crate::panel_text::disk_items(&idx, &model, &size, &[]);
     let disks = crate::panel_text::disk_items(&idx, &model, &size, &iface);
     let nics = vals(&q(&["nic", "where", "PhysicalAdapter=TRUE", "get", "Name", "/value"]), "Name");
-    let bad = vals(&q(&["path", "Win32_PnPEntity", "where", "ConfigManagerErrorCode<>0", "get", "Name", "/value"]), "Name");
+    // a driverless device often has no Name yet: show it as 未知设备 instead of an empty entry
+    let bad: Vec<String> = vals(&q(&["path", "Win32_PnPEntity", "where", "ConfigManagerErrorCode<>0", "get", "Name", "/value"]), "Name")
+        .into_iter().map(|n| if n.is_empty() { "未知设备".to_string() } else { n }).collect();
     let mut t = format!("硬盘：{}\n", if all.is_empty() { "没识别到（新笔记本可能要 Intel VMD/RST 驱动）".to_string() } else { format!("已识别 {} 块 — {}", all.len(), all.join("；")) });
     t += &format!("网卡：{}\n", if nics.is_empty() { "没识别到".to_string() } else { format!("已识别 {} 块 — {}", nics.len(), nics.join("；")) });
     t += &format!("缺驱动：{}", if bad.is_empty() { "无".to_string() } else { format!("{} 个 — {}", bad.len(), bad.join("；")) });

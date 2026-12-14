@@ -143,7 +143,8 @@ def boot(a):
            # VID/PID yet (a boot-time usb-net with the same IDs made PnP install the hot-plugged one by itself)
            "-device", "qemu-xhci"]
     if a.vgamem:
-        cmd += ["-global", f"VGA.vgamem_mb={a.vgamem}"]
+        # an explicit std VGA: "-global VGA.vgamem_mb" went unused (this QEMU's default display device is not "VGA")
+        cmd += ["-vga", "none", "-device", f"VGA,vgamem_mb={a.vgamem}"]
     if a.firmware == "uefi":
         import shutil
         if win:
@@ -196,7 +197,9 @@ def res_main(a, pe):
     ok, detail = False, f"not up after {int(time.time() - t0)} s"
     try:
         if up:
-            time.sleep(25)
+            for _ in range(6):  # the panel comes up after /health; give the desktop time to settle
+                time.sleep(15)
+                print("screen", screen_size(a), flush=True)
             ok, detail = panel_fits(pe, a)
     finally:
         vm.kill()

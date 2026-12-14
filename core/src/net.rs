@@ -120,7 +120,7 @@ pub async fn supervise_cloudflared(s: Settings) {
                 }
                 TUNNEL_RUNNING.store(true, Ordering::Relaxed);
                 TUNNEL_PID.store(child.id().unwrap_or(0), Ordering::Relaxed);
-                ev(format!("tunnel mode: cloudflared started (pid {:?}), log: {}", child.id(), log_path.display()));
+                ev(format!("tunnel mode: cloudflared started (pid {}), log: {}", child.id().map(|p| p.to_string()).unwrap_or_else(|| "?".into()), log_path.display()));
                 let mut demote = false;
                 let st = if may_demote && proto != "http2" {
                     let state_dir = s.state_dir.clone();
@@ -166,7 +166,7 @@ pub async fn supervise_cloudflared(s: Settings) {
                 TUNNEL_RUNNING.store(false, Ordering::Relaxed);
                 TUNNEL_PID.store(0, Ordering::Relaxed);
                 TUNNEL_RESTARTS.fetch_add(1, Ordering::Relaxed);
-                ev(format!("tunnel mode: cloudflared exited ({st:?}); restarting in {backoff}s"));
+                ev(format!("tunnel mode: cloudflared {}; restarting in {backoff}s", match &st { Ok(x) => exit_text(x.code()), Err(e) => format!("wait failed: {e}") }));
             }
             Err(e) => ev(format!("tunnel mode: cannot start {bin}: {e}; retrying in {backoff}s")),
         }
@@ -323,6 +323,20 @@ pub fn pe_net_plan(is_pe: bool, net: NetMode, enabled: bool, has_ip: bool) -> (b
 }
 
 /// One line to stderr and to `<state_dir>/pe-network.log`.
+/// "exit 0", or "killed (no exit code)" when the process ended without one (log text, not Rust Debug).
+#[allow(dead_code)]
+pub(crate) fn exit_text(code: Option<i32>) -> String {
+    match code { Some(c) => format!("exit {c}"), None => "killed (no exit code)".into() }
+}
+
+#[cfg(test)]
+#[test]
+fn exit_text_has_no_debug_wrapping() {
+    assert_eq!(exit_text(Some(0)), "exit 0");
+    assert_eq!(exit_text(Some(1)), "exit 1");
+    assert_eq!(exit_text(None), "killed (no exit code)");
+}
+
 pub(crate) fn pe_log(state_dir: &str, msg: &str) {
     eprintln!("winpe: {msg}");
     if state_dir.is_empty() {
@@ -345,7 +359,7 @@ async fn wpeutil(arg: &str) -> String {
         Ok(Ok(o)) => {
             let text = platform::decode_output(&[o.stdout, o.stderr].concat());
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("exit {:?}{}{}", o.status.code(), if text.is_empty() { "" } else { ": " }, text.chars().take(200).collect::<String>())
+            format!("{}{}{}", exit_text(o.status.code()), if text.is_empty() { "" } else { ": " }, text.chars().take(200).collect::<String>())
         }
         Ok(Err(e)) => format!("cannot run: {e}"),
         Err(_) => "timed out after 120 s".into(),

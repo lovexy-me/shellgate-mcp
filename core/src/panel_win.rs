@@ -9,14 +9,22 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Settings;
+use crate::panel_text::{place, Slot};
 
 struct Ui {
     s: Settings,
     rt: tokio::runtime::Handle,
     status: isize, hw: isize, prog: isize, log: isize, src: isize, disk: isize, user: isize, bkey: isize, ssid: isize, psk: isize,
+    /// every child control and where it goes; WM_SIZE re-places them all
+    slots: Vec<(isize, Slot)>,
 }
 static UI: OnceLock<Ui> = OnceLock::new();
-static HW_TEXT: Mutex<(String, Vec<String>, Vec<String>)> = Mutex::new((String::new(), Vec::new(), Vec::new()));
+
+/// What the hardware thread last read: the text, the target disks, the install images and whether to
+/// preselect the first image.
+#[derive(Clone, Default)]
+struct HwInfo { text: String, disks: Vec<String>, images: Vec<String>, preselect: bool }
+static HW_TEXT: Mutex<Option<HwInfo>> = Mutex::new(None);
 
 const B_HEALTH: usize = 101; const B_FIXBOOT: usize = 102; const B_RESETPW: usize = 103; const B_INSTALL: usize = 104; const B_CANCEL: usize = 105;
 const B_LOCAL: usize = 111; const B_LAN: usize = 112; const B_TUNNEL: usize = 113; const B_WIFI: usize = 114;
@@ -59,34 +67,36 @@ fn refresh_hardware() {
         c.output().map(|o| crate::platform::decode_output(&o.stdout)).unwrap_or_default()
     };
     let vals = |t: &str, k: &str| -> Vec<String> { t.lines().filter_map(|l| l.trim().strip_prefix(&format!("{k}=")).map(|v| v.trim().to_string())).collect() };
-    let d = q(&["diskdrive", "get", "Index,Model,Size", "/value"]);
-    let (idx, model, size) = (vals(&d, "Index"), vals(&d, "Model"), vals(&d, "Size"));
-    let disks: Vec<String> = idx.iter().enumerate().map(|(i, x)| format!("{x}  {}  {} GB", model.get(i).cloned().unwrap_or_default(),
-        size.get(i).and_then(|s| s.parse::<u64>().ok()).map(|b| b / 1_000_000_000).unwrap_or(0))).collect();
+    let d = q(&["diskdrive", "get", "Index,InterfaceType,Model,Size", "/value"]);
+    let (idx, iface, model, size) = (vals(&d, "Index"), vals(&d, "InterfaceType"), vals(&d, "Model"), vals(&d, "Size"));
+    // every disk in the text; the install box offers only non-USB ones
+    let all: Vec<String> = crate::panel_text::disk_items(&idx, &model, &size, &[]);
+    let disks = crate::panel_text::disk_items(&idx, &model, &size, &iface);
     let nics = vals(&q(&["nic", "where", "PhysicalAdapter=TRUE", "get", "Name", "/value"]), "Name");
     let bad = vals(&q(&["path", "Win32_PnPEntity", "where", "ConfigManagerErrorCode<>0", "get", "Name", "/value"]), "Name");
-    let mut t = format!("硬盘：{}\n", if disks.is_empty() { "没识别到（新笔记本可能要 Intel VMD/RST 驱动）".to_string() } else { format!("已识别 {} 块 — {}", disks.len(), disks.join("；")) });
+    let mut t = format!("硬盘：{}\n", if all.is_empty() { "没识别到（新笔记本可能要 Intel VMD/RST 驱动）".to_string() } else { format!("已识别 {} 块 — {}", all.len(), all.join("；")) });
     t += &format!("网卡：{}\n", if nics.is_empty() { "没识别到".to_string() } else { format!("已识别 {} 块 — {}", nics.len(), nics.join("；")) });
-    t += &format!("缺驱动：{}", if bad.is_empty() { "无".to_string() } else { format!("{} 个 — {}", bad.len(), bad.iter().take(6).cloned().collect::<Vec<_>>().join("；")) });
-    let imgs = images();
-    if let Ok(mut h) = HW_TEXT.lock() { *h = (t, disks, imgs); }
+    t += &format!("缺驱动：{}", if bad.is_empty() { "无".to_string() } else { format!("{} 个 — {}", bad.len(), bad.join("；")) });
+    let (images, preselect) = images();
+    if let Ok(mut h) = HW_TEXT.lock() { *h = Some(HwInfo { text: t, disks, images, preselect }); }
 }
 
-/// Install images on the stick (not our own PE ISO).
-fn images() -> Vec<String> {
+/// Install images on the stick, best first (no PE / rescue ISOs), and whether to preselect the first.
+fn images() -> (Vec<String>, bool) {
     let stick = crate::playbook::builtin_vars().into_iter().find(|(k, _)| k == "stick").map(|x| x.1).unwrap_or_default();
-    if stick.is_empty() { return vec![]; }
+    if stick.is_empty() { return (vec![], false); }
     let mut out = vec![];
     for d in ["", "iso", "ISO", "images", "windows", "shellgate\\fixtures"] {
         for e in std::fs::read_dir(format!("{stick}\\{d}")).into_iter().flatten().flatten() {
             let p = e.path();
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if ["iso", "wim", "esd"].contains(&ext.as_str()) && !(ext == "iso" && crate::ventoy::iso_volume_id(&p).is_some_and(|v| v.starts_with("SGPE_"))) {
-                out.push(p.to_string_lossy().to_string());
+            if ["iso", "wim", "esd"].contains(&ext.as_str()) {
+                let label = if ext == "iso" { crate::ventoy::iso_volume_id(&p) } else { None };
+                out.push((p.to_string_lossy().to_string(), label));
             }
         }
     }
-    out
+    crate::panel_text::rank_images(&out)
 }
 
 fn status_text(s: &Settings) -> String {
@@ -130,37 +140,45 @@ unsafe fn run(s: Settings, rt: tokio::runtime::Handle) {
     let f = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, wide("Microsoft YaHei").as_ptr());
     let font = if f.is_null() { GetStockObject(DEFAULT_GUI_FONT) as HFONT } else { f };
     let st = WS_BORDER as u32;
+    // read-only, word-wrapped, scrollable text (no ES_AUTOHSCROLL: long lines wrap instead of being cut)
     let ro = (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_BORDER;
-    let status = ctl(w, "STATIC", "启动中…", st, 10, 10, 990, 90, 0, font);
-    let hw = ctl(w, "STATIC", "正在识别硬盘和网卡…", st, 10, 106, 990, 70, 0, font);
-    let mut x = 10;
-    for (id, t) in [(B_HEALTH, "体检"), (B_FIXBOOT, "修复引导"), (B_RESETPW, "重置密码"), (B_INSTALL, "装系统"), (B_CANCEL, "停止剧本")] {
-        ctl(w, "BUTTON", t, BS_PUSHBUTTON as u32, x, 184, 110, 30, id, font); x += 118;
+    let mut slots: Vec<(isize, Slot)> = vec![];
+    let (cw, ch) = client_size(w);
+    let mut add = |class: &str, text: &str, style: u32, slot: Slot, id: usize| -> isize {
+        let r = place(slot, cw, ch);
+        let h = if class == "COMBOBOX" { r.h + 240 } else { r.h };
+        let hw = ctl(w, class, text, style, r.x, r.y, r.w, h, id, font);
+        slots.push((hw, slot));
+        hw
+    };
+    let status = add("STATIC", "启动中…", st, Slot::Status, 0);
+    let hw = add("EDIT", "正在识别硬盘和网卡…", ro, Slot::Hw, 0);
+    for (i, (id, t)) in [(B_HEALTH, "体检"), (B_FIXBOOT, "修复引导"), (B_RESETPW, "重置密码"), (B_INSTALL, "装系统"), (B_CANCEL, "停止剧本")].into_iter().enumerate() {
+        add("BUTTON", t, BS_PUSHBUTTON as u32, Slot::Action(i as i32), id);
     }
-    ctl(w, "STATIC", "安装源", 0, 10, 224, 60, 24, 0, font);
-    let src = ctl(w, "COMBOBOX", "", (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32 | WS_VSCROLL, 70, 220, 420, 200, 0, font);
-    ctl(w, "STATIC", "磁盘", 0, 500, 224, 40, 24, 0, font);
-    let disk = ctl(w, "COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL, 540, 220, 230, 200, 0, font);
-    ctl(w, "STATIC", "账户", 0, 780, 224, 40, 24, 0, font);
-    let user = ctl(w, "EDIT", "Administrator", (ES_AUTOHSCROLL as u32) | WS_BORDER, 820, 220, 180, 26, 0, font);
-    ctl(w, "STATIC", "BitLocker 恢复密钥（没加密就空着）", 0, 10, 256, 260, 24, 0, font);
-    let bkey = ctl(w, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_BORDER, 270, 252, 500, 26, 0, font);
-    let prog = ctl(w, "STATIC", "还没跑过剧本", st, 10, 286, 990, 26, 0, font);
-    let log = ctl(w, "EDIT", "", ro, 10, 318, 990, 280, 0, font);
-    x = 10;
-    for (id, t) in [(B_LOCAL, "仅本机"), (B_LAN, "本机+局域网"), (B_TUNNEL, "本机+局域网+隧道")] {
-        ctl(w, "BUTTON", t, BS_PUSHBUTTON as u32, x, 606, 150, 28, id, font); x += 156;
+    add("STATIC", "安装源", 0, Slot::LblSrc, 0);
+    let src = add("COMBOBOX", "", (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32 | WS_VSCROLL, Slot::Src, 0);
+    add("STATIC", "磁盘", 0, Slot::LblDisk, 0);
+    let disk = add("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL, Slot::Disk, 0);
+    add("STATIC", "账户", 0, Slot::LblUser, 0);
+    let user = add("EDIT", "Administrator", (ES_AUTOHSCROLL as u32) | WS_BORDER, Slot::User, 0);
+    add("STATIC", "BitLocker 恢复密钥（没加密就空着）", 0, Slot::LblKey, 0);
+    let bkey = add("EDIT", "", (ES_AUTOHSCROLL as u32) | WS_BORDER, Slot::Key, 0);
+    let prog = add("STATIC", "还没跑过剧本", st, Slot::Prog, 0);
+    let log = add("EDIT", "", ro, Slot::Log, 0);
+    for (i, (id, t)) in [(B_LOCAL, "仅本机"), (B_LAN, "本机+局域网"), (B_TUNNEL, "本机+局域网+隧道")].into_iter().enumerate() {
+        add("BUTTON", t, BS_PUSHBUTTON as u32, Slot::Mode(i as i32), id);
     }
-    ctl(w, "STATIC", "Wi-Fi", 0, 490, 610, 40, 24, 0, font);
-    let ssid = ctl(w, "EDIT", &s.wifi_ssid, (ES_AUTOHSCROLL as u32) | WS_BORDER, 535, 606, 150, 26, 0, font);
-    let psk = ctl(w, "EDIT", "", (ES_AUTOHSCROLL | ES_PASSWORD) as u32 | WS_BORDER, 690, 606, 150, 26, 0, font);
-    ctl(w, "BUTTON", "保存 Wi-Fi", BS_PUSHBUTTON as u32, 846, 606, 154, 28, B_WIFI, font);
-    x = 10;
-    for (id, t) in [(B_CMD, "命令行"), (B_TOOLS, "工具菜单"), (B_REBOOT, "重启"), (B_OFF, "关机")] {
-        ctl(w, "BUTTON", t, BS_PUSHBUTTON as u32, x, 642, 110, 28, id, font); x += 118;
+    add("STATIC", "Wi-Fi", 0, Slot::LblWifi, 0);
+    let ssid = add("EDIT", &s.wifi_ssid, (ES_AUTOHSCROLL as u32) | WS_BORDER, Slot::Ssid, 0);
+    let psk = add("EDIT", "", (ES_AUTOHSCROLL | ES_PASSWORD) as u32 | WS_BORDER, Slot::Psk, 0);
+    add("BUTTON", "保存 Wi-Fi", BS_PUSHBUTTON as u32, Slot::WifiBtn, B_WIFI);
+    for (i, (id, t)) in [(B_CMD, "命令行"), (B_TOOLS, "工具菜单"), (B_REBOOT, "重启"), (B_OFF, "关机")].into_iter().enumerate() {
+        add("BUTTON", t, BS_PUSHBUTTON as u32, Slot::Tool(i as i32), id);
     }
-    let _ = UI.set(Ui { s, rt, status, hw, prog, log, src, disk, user, bkey, ssid, psk });
+    let _ = UI.set(Ui { s, rt, status, hw, prog, log, src, disk, user, bkey, ssid, psk, slots });
     ShowWindow(w, SW_MAXIMIZE);
+    relayout(w);
     SetTimer(w, 1, 1000, None);
     let mut m: MSG = std::mem::zeroed();
     while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
@@ -169,12 +187,58 @@ unsafe fn run(s: Settings, rt: tokio::runtime::Handle) {
     }
 }
 
-fn combo_fill(h: isize, items: &[String]) {
+fn client_size(w: HWND) -> (i32, i32) {
+    let mut r: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(w, &mut r); }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Re-place every control for the current client size (WM_SIZE), redrawing once at the end.
+fn relayout(w: HWND) {
+    let Some(u) = UI.get() else { return };
+    let (cw, ch) = client_size(w);
+    if cw <= 0 || ch <= 0 { return; } // minimised
+    unsafe {
+        let mut dwp = BeginDeferWindowPos(u.slots.len() as i32);
+        for &(h, slot) in &u.slots {
+            let r = place(slot, cw, ch);
+            let hh = if is_combo(h, u) { r.h + 240 } else { r.h };
+            if !dwp.is_null() { dwp = DeferWindowPos(dwp, h as HWND, std::ptr::null_mut(), r.x, r.y, r.w, hh, SWP_NOZORDER | SWP_NOACTIVATE); }
+            else { MoveWindow(h as HWND, r.x, r.y, r.w, hh, 0); }
+        }
+        if !dwp.is_null() { EndDeferWindowPos(dwp); }
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(w, std::ptr::null(), 1);
+    }
+}
+fn is_combo(h: isize, u: &Ui) -> bool { h == u.src || h == u.disk }
+
+/// Refill a combo box, keeping the user's choice when it is still listed. `preselect`: select the first
+/// item when nothing was chosen. (A CBS_DROPDOWNLIST ignores WM_SETTEXT, so the old refill lost the disk
+/// choice on every hardware change and the box showed empty.)
+fn combo_fill(h: isize, items: &[String], preselect: bool) {
     unsafe {
         let cur = get_text(h);
         SendMessageW(h as HWND, CB_RESETCONTENT, 0, 0);
         for it in items { SendMessageW(h as HWND, CB_ADDSTRING, 0, wide(it).as_ptr() as LPARAM); }
-        if cur.is_empty() && !items.is_empty() { SendMessageW(h as HWND, CB_SETCURSEL, 0, 0); } else { set_text(h, &cur); }
+        let found = if cur.is_empty() { CB_ERR } else { SendMessageW(h as HWND, CB_FINDSTRINGEXACT, usize::MAX, wide(&cur).as_ptr() as LPARAM) as i32 };
+        if found != CB_ERR { SendMessageW(h as HWND, CB_SETCURSEL, found as usize, 0); }
+        else if cur.is_empty() && preselect && !items.is_empty() { SendMessageW(h as HWND, CB_SETCURSEL, 0, 0); }
+        else if !cur.is_empty() && h == UI.get().map(|u| u.src).unwrap_or(0) { set_text(h, &cur); } // a typed path in the source box stays
+    }
+}
+
+/// Set the log box, staying at the bottom only when the reader was already there.
+fn set_log(h: isize, text: &str) {
+    unsafe {
+        let mut si: SCROLLINFO = std::mem::zeroed();
+        si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+        si.fMask = SIF_ALL;
+        let had = GetScrollInfo(h as HWND, SB_VERT as i32, &mut si) != 0;
+        let follow = !had || crate::panel_text::at_bottom(si.nPos, si.nPage, si.nMax);
+        let first = SendMessageW(h as HWND, 0x00CE, 0, 0) as isize; // EM_GETFIRSTVISIBLELINE
+        if !update_text(h, text) { return; }
+        if follow { SendMessageW(h as HWND, 0x00B6, 0, 100000); } // EM_LINESCROLL to the end
+        else if first > 0 { SendMessageW(h as HWND, 0x00B6, 0, first); }
     }
 }
 
@@ -187,16 +251,15 @@ fn tick(u: &Ui) {
     if log.is_empty() {
         log = crate::events::recent(30).into_iter().map(|(_, m)| m).collect::<Vec<_>>().join("\n");
     }
-    if update_text(u.log, &log) {
-        unsafe { SendMessageW(u.log as HWND, 0x00B6, 0, 100000); }
-    }
-    let (t, disks, imgs) = HW_TEXT.lock().map(|h| h.clone()).unwrap_or_default();
+    set_log(u.log, &log);
+    let Some(hi) = HW_TEXT.lock().ok().and_then(|h| h.clone()) else { return };
     let mut last = LAST_HW.lock().unwrap_or_else(|e| e.into_inner());
-    if !t.is_empty() && *last != t {
-        update_text(u.hw, &t);
-        combo_fill(u.disk, &disks);
-        combo_fill(u.src, &imgs);
-        *last = t;
+    let key = format!("{}\u{1}{}\u{1}{}", hi.text, hi.disks.join("\u{2}"), hi.images.join("\u{2}"));
+    if *last != key {
+        update_text(u.hw, &hi.text);
+        combo_fill(u.disk, &hi.disks, false);
+        combo_fill(u.src, &hi.images, hi.preselect);
+        *last = key;
     }
 }
 
@@ -232,6 +295,14 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let Some(u) = UI.get() else { return DefWindowProcW(w, msg, wp, lp) };
     match msg {
         WM_TIMER => { tick(u); 0 }
+        WM_SIZE => { relayout(w); 0 }
+        WM_GETMINMAXINFO => {
+            // keep the client area at least the layout's minimum (plus the frame)
+            let mi = &mut *(lp as *mut MINMAXINFO);
+            mi.ptMinTrackSize.x = crate::panel_text::MIN_CW + 20;
+            mi.ptMinTrackSize.y = crate::panel_text::MIN_CH + 40;
+            0
+        }
         WM_CLOSE => { if ask("关闭面板？（关掉后在命令行运行 shellgate --panel 可重新打开）") { DestroyWindow(w); } 0 }
         WM_DESTROY => { PostQuitMessage(0); 0 }
         WM_COMMAND => {
@@ -240,7 +311,12 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 B_HEALTH => start_playbook(u, "health", serde_json::json!({})),
                 B_FIXBOOT => start_playbook(u, "fixboot", serde_json::json!({})),
                 B_RESETPW => start_playbook(u, "resetpw", serde_json::json!({"user": get_text(u.user), "bitlocker_key": get_text(u.bkey)})),
-                B_INSTALL => start_playbook(u, "install", serde_json::json!({"source": get_text(u.src), "disk": disk, "user": "User"})),
+                B_INSTALL => {
+                    let src = get_text(u.src);
+                    if src.trim().is_empty() { say("先在「安装源」里选或填 Windows 安装镜像（ISO / WIM / ESD）。"); }
+                    else if disk.is_empty() { say("先在「磁盘」里选要装系统的盘（会清空这块盘）。U 盘不在列表里。"); }
+                    else { start_playbook(u, "install", serde_json::json!({"source": src, "disk": disk, "user": "User"})); }
+                }
                 B_CANCEL => { if crate::playbook::cancel() { say("已停止。"); } }
                 B_LOCAL => set_mode(u, "local"),
                 B_LAN => set_mode(u, "lan"),

@@ -119,7 +119,7 @@ async fn run(exe: &str, args: &[&str]) -> String {
     let mut c = crate::platform::new_command(&path);
     c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     match tokio::time::timeout(Duration::from_secs(60), c.output()).await {
-        Ok(Ok(o)) => format!("exit {:?}", o.status.code()),
+        Ok(Ok(o)) => crate::net::exit_text(o.status.code()),
         Ok(Err(e)) => format!("cannot run: {e}"),
         Err(_) => "timed out".into(),
     }
@@ -153,10 +153,13 @@ async fn wifi_connect(s: &Settings) {
 }
 
 // ---------------------------------------------------------------- hot-plugged phone tethering (WinPE)
-// WinPE's PnP never installs a device plugged in after boot: a phone turned to USB tethering then sits
-// in Device Manager as "RNDIS" with problem 28 (no driver) although rndiscmp.inf / netrndis.inf are in
-// X:\Windows\INF. Each autonet round looks for such devices and `drvload`s the in-box INF once per
-// device instance. Logs carry the class / hardware ID only (never the instance path, which can hold
+// A phone turned to USB tethering can sit in Device Manager as "RNDIS" with problem 28 (no driver).
+// Real machine 12-14 (setupapi.dev.log): Android phones expose RNDIS as USB\Class_E0&SubClass_01&Prot_03,
+// and no INF in WinPE matches it - rndiscmp.inf only lists USB\MS_COMP_RNDIS&MS_SUBCOMP_5162001 and
+// USB\Class_EF&SubClass_04&Prot_01 (full Windows uses wceisvista.inf, which WinPE lacks). The PE build
+// therefore stages its own sg-rndis.inf (those IDs -> netrndis.inf) so PnP binds the phone itself; as a
+// fallback each autonet round looks for such devices and `drvload`s sg-rndis.inf (then the in-box INFs)
+// once per device instance. Logs carry the class / hardware ID only (never the instance path, which can hold
 // the phone's serial number).
 
 /// Which in-box driver a driverless USB function wants, from its compatible / hardware IDs.
@@ -168,9 +171,20 @@ impl Tether {
     pub fn name(&self) -> &'static str {
         match self { Tether::Rndis => "RNDIS", Tether::Ncm => "CDC NCM", Tether::Ecm => "CDC ECM" }
     }
-    /// In-box INFs to try, in order (only those present in <windir>\INF are run).
+    /// INFs to try, in order: ShellGate's own (under Program Files\ShellGate\drivers, put there by the PE
+    /// build) first, then in-box ones under <windir>\INF. Only files that exist are run.
     pub fn infs(&self) -> &'static [&'static str] {
-        match self { Tether::Rndis => &["rndiscmp.inf", "netrndis.inf"], Tether::Ncm | Tether::Ecm => &["usbncm.inf", "usbecm.inf"] }
+        match self {
+            Tether::Rndis => &["@sg-rndis\\sg-rndis.inf", "rndiscmp.inf", "netrndis.inf"],
+            Tether::Ncm | Tether::Ecm => &["usbncm.inf", "usbecm.inf"],
+        }
+    }
+    /// Full path of one entry of `infs()`: `@dir\\file` is under `sg_drivers`, the rest under `<windir>\INF`.
+    pub fn inf_path(entry: &str, windir: &str, sg_drivers: &str) -> String {
+        match entry.strip_prefix('@') {
+            Some(rel) => format!("{sg_drivers}\\{rel}"),
+            None => format!("{windir}\\INF\\{entry}"),
+        }
     }
 }
 
@@ -295,7 +309,7 @@ async fn run_out(exe: &str, args: &[&str]) -> String {
     match tokio::time::timeout(Duration::from_secs(90), c.output()).await {
         Ok(Ok(o)) => {
             let t = crate::platform::decode_output(&[o.stdout, o.stderr].concat()).split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("exit {:?}{}{}", o.status.code(), if t.is_empty() { "" } else { ": " }, t.chars().take(160).collect::<String>())
+            format!("{}{}{}", crate::net::exit_text(o.status.code()), if t.is_empty() { "" } else { ": " }, t.chars().take(160).collect::<String>())
         }
         Ok(Err(e)) => format!("cannot run: {e}"),
         Err(_) => "timed out".into(),
@@ -311,13 +325,15 @@ async fn tether_drivers(s: &Settings, tried: &mut std::collections::HashSet<Stri
     if todo.is_empty() { return false; }
     let log = |m: String| { crate::net::pe_log(&s.state_dir, &m); crate::events::ev(format!("network: {m}")); };
     let windir = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")).unwrap_or_else(|_| "X:\\Windows".into());
+    // the PE build copies sg-rndis.inf to X:\Program Files\ShellGate\drivers (next to shellgate.exe there)
+    let sg_drivers = std::env::var("ProgramFiles").map(|p| format!("{p}\\ShellGate\\drivers")).unwrap_or_else(|_| "X:\\Program Files\\ShellGate\\drivers".into());
     for (i, kind, id) in todo {
         let d = &devs[i];
         tried.insert(d.instance.to_ascii_uppercase());
-        let infs: Vec<String> = kind.infs().iter().map(|f| format!("{windir}\\INF\\{f}")).filter(|p| std::path::Path::new(p).is_file()).collect();
+        let infs: Vec<String> = kind.infs().iter().map(|f| Tether::inf_path(f, &windir, &sg_drivers)).filter(|p| std::path::Path::new(p).is_file()).collect();
         log(format!("USB tethering device {} ({} via {id}) has no driver (code 28)", hwid_for_log(d), kind.name()));
         if infs.is_empty() {
-            log(format!("no in-box {} driver INF in {windir}\\INF; add one to the stick's drivers", kind.name()));
+            log(format!("no {} driver INF in {sg_drivers} or {windir}\\INF; add one to the stick's drivers", kind.name()));
             continue;
         }
         for inf in &infs {
@@ -499,7 +515,10 @@ mod tests {
         assert_eq!(tether_kind(&v(&["USB\\Class_02&SubClass_060"])), None);
         assert_eq!(tether_kind(&v(&["USB\\Class_e0"])), None);
         assert_eq!(tether_kind(&[]), None);
-        assert_eq!(Tether::Rndis.infs(), &["rndiscmp.inf", "netrndis.inf"]);
+        assert_eq!(Tether::Rndis.infs(), &["@sg-rndis\\sg-rndis.inf", "rndiscmp.inf", "netrndis.inf"]);
+        assert_eq!(Tether::inf_path(Tether::Rndis.infs()[0], "X:\\Windows", "X:\\Program Files\\ShellGate\\drivers"),
+                   "X:\\Program Files\\ShellGate\\drivers\\sg-rndis\\sg-rndis.inf");
+        assert_eq!(Tether::inf_path("rndiscmp.inf", "X:\\Windows", "D"), "X:\\Windows\\INF\\rndiscmp.inf");
     }
 
     #[test]

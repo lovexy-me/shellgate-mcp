@@ -22,6 +22,7 @@ FEATURES = [
     ("F07", 1, "网络状态机：有线自动联网", "状态 net 进入 online:wired，链路里有 wired 且有地址"),
     ("F08", 1, "网络状态机：手机 USB 共享（RNDIS）识别", "QEMU usb-net 识别为 usb 链路并拿到地址"),
     ("F19", 1, "手机开机后再插入 USB 共享（热插拔 RNDIS）自动装驱动", "QMP device_add usb-net 后：新设备不再是错误码 28（无驱动）；记录修复是否运行（drvload）和有没有拿到地址"),
+    ("F20", 1, "安卓 USB 共享驱动（Class_E0&SubClass_01&Prot_03）已暂存", "镜像里有 oem*.inf 列出 USB\\Class_E0&SubClass_01&Prot_03（sg-rndis.inf，DISM 注入），且 Program Files\\ShellGate\\drivers\\sg-rndis\\sg-rndis.inf 存在（autonet 回退用）"),
     ("F09", 1, "事件流 SSE", "GET /admin/api/events 先给 state，再收到新事件"),
     ("F10", 1, "网页面板（局域网）", "/admin/ 返回 200，api/status 无令牌 401、有令牌 200，含 links"),
     ("F11", 1, "管理页登录与轮询无竞态（11-12 缺陷 3-A）", "admin.html：迟到的 401 不清掉新登录的令牌（静态检查 _tok 比对）"),
@@ -283,6 +284,16 @@ def main():
             if any(l.get("ipv4") for l in usb):  # the hot-plugged adapter came up with an address: F08 proven too
                 rec("F08", True, f"hot-plugged usb={usb[0]}")
         guard("F19", f19)
+
+        def f20():
+            # QEMU's usb-net is not an Android phone (its IDs already match rndiscmp.inf), so the phone ID can
+            # only be checked as staged: an oemN.inf in the driver store that lists it, plus autonet's copy
+            rc, out = pe.sh('findstr /m /i /c:"Class_E0&SubClass_01&Prot_03" X:\\Windows\\INF\\oem*.inf', 60)
+            staged = [l.strip() for l in out.splitlines() if l.strip().lower().endswith(".inf")]
+            rc2, out2 = pe.sh('if exist "X:\\Program Files\\ShellGate\\drivers\\sg-rndis\\sg-rndis.inf" (echo present) else (echo missing)', 60)
+            copy = "present" in out2
+            rec("F20", bool(staged) and copy, f"staged={staged[:3]} fallback copy={'present' if copy else 'missing'}")
+        guard("F20", f20)
 
         def f09():
             import http.client

@@ -383,6 +383,18 @@ try {
         & $Dism /Image:$Mount /Add-Driver /Driver:"$d" /Recurse /ForceUnsigned | Out-Null
         if ($LASTEXITCODE -ne 0) { Say "  部分驱动未装入 (dism $LASTEXITCODE)" Yellow }
     }
+    # Android USB tethering: phones expose RNDIS as USB\Class_E0&SubClass_01&Prot_03, which only full
+    # Windows' wceisvista.inf matches; WinPE's rndiscmp.inf does not, so the phone stayed at problem 28
+    # (real machine, 12-14). sg-rndis.inf maps those IDs onto the in-box netrndis.inf. Staged in the
+    # driver store so PnP binds a hot-plugged phone by itself; a copy under Program Files\ShellGate is
+    # what autonet drvloads if it still finds the phone driverless.
+    $sgRndis = Join-Path $PSScriptRoot 'files\drivers\sg-rndis'
+    Say "注入驱动 $sgRndis"
+    & $Dism /Image:$Mount /Add-Driver /Driver:"$sgRndis\sg-rndis.inf" /ForceUnsigned | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sg-rndis.inf 未能注入 (dism $LASTEXITCODE)" }
+    $sgDrv = Join-Path $Mount 'Program Files\ShellGate\drivers\sg-rndis'
+    New-Item -ItemType Directory -Force -Path $sgDrv | Out-Null
+    Copy-Item "$sgRndis\sg-rndis.inf" $sgDrv -Force
 
     # --- scratch space, startup scripts
     & $Dism /Image:$Mount /Set-ScratchSpace:$ScratchMB | Out-Null

@@ -1,0 +1,45 @@
+; sg-rndis.inf - ShellGate PE: binds Android / generic RNDIS USB tethering to the in-box RNDIS host driver.
+; WinPE ships rndiscmp.inf, which matches only USB\MS_COMP_RNDIS&MS_SUBCOMP_5162001 and
+; USB\Class_EF&SubClass_04&Prot_01. Android phones (Xiaomi and most others) expose RNDIS as
+; USB\Class_E0&SubClass_01&Prot_03, which full Windows matches with wceisvista.inf - not in WinPE -
+; so the phone stays at problem 28. This INF carries no binaries: it reuses netrndis.inf (rndismp6.sys).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ShellGate%
+DriverVer   = 12/14/2026,10.0.19041.2
+
+[Manufacturer]
+%ShellGate% = SgRndis,NTamd64,NTx86
+
+[SgRndis.NTamd64]
+%RndisDevice% = SG_RNDIS, USB\Class_E0&SubClass_01&Prot_03
+%RndisDevice% = SG_RNDIS, USB\Class_EF&SubClass_04&Prot_01
+%RndisDevice% = SG_RNDIS, USB\MS_COMP_RNDIS
+
+[SgRndis.NTx86]
+%RndisDevice% = SG_RNDIS, USB\Class_E0&SubClass_01&Prot_03
+%RndisDevice% = SG_RNDIS, USB\Class_EF&SubClass_04&Prot_01
+%RndisDevice% = SG_RNDIS, USB\MS_COMP_RNDIS
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[SG_RNDIS]
+Characteristics   = 0x84
+BusType           = 15
+include           = netrndis.inf
+needs             = usbrndis6.ndi
+*IfType           = 6
+*MediaType        = 0
+*PhysicalMediaType = 14
+
+[SG_RNDIS.Services]
+include = netrndis.inf
+needs   = usbrndis6.ndi.Services
+
+[Strings]
+ShellGate   = "ShellGate PE"
+RndisDevice = "Remote NDIS Compatible Device (USB tethering)"

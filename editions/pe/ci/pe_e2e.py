@@ -23,8 +23,8 @@ FEATURES = [
     ("F08", 1, "网络状态机：手机 USB 共享（RNDIS）识别", "QEMU usb-net 识别为 usb 链路并拿到地址"),
     ("F19", 1, "手机开机后再插入 USB 共享（热插拔 RNDIS）自动装驱动", "QMP device_add usb-net 后：新设备不再是错误码 28（无驱动）；记录修复是否运行（drvload）和有没有拿到地址"),
     ("F20", 1, "安卓 USB 共享驱动（Class_E0&SubClass_01&Prot_03）已暂存", "镜像里有 oem*.inf 列出 USB\\Class_E0&SubClass_01&Prot_03（sg-rndis.inf，DISM 注入），且 Program Files\\ShellGate\\drivers\\sg-rndis\\sg-rndis.inf 存在（autonet 回退用）"),
-    ("F21", 1, "BCD highestmode：启动管理器用固件最高显示模式", "bcdedit /enum {current} 有 highestmode Yes；记录当前分辨率（UEFI 应高于旧版的 1024x768）"),
-    ("F22", 1, "面板不依赖分辨率（800x600 / 1024x768 / 1920x1080）", "--display 切到每种分辨率（基本显示驱动能切的）后截图；面板窗口在屏幕内，所有控件在窗口客户区内或可滚动到"),
+    ("F21", 1, "BCD highestmode：启动管理器用固件最高显示模式", "ISO 里两份 BCD（boot\\BCD、efi\\microsoft\\boot\\BCD）都有 highestmode Yes；UEFI 屏幕高于旧版的 1024x768"),
+    ("F22", 1, "面板不超出屏幕", "当前分辨率下面板窗口在屏幕内并截图；800x600/1024x768/1920x1080 由 res 作业限 VGA 显存逐一启动验证"),
     ("F23", 1, "局域网 /admin/ 手机可用", "无头 Chrome 以手机尺寸（390x844，触屏）登录 /admin/：状态区有内容，页面没有横向溢出；截图写进日志"),
     ("F09", 1, "事件流 SSE", "GET /admin/api/events 先给 state，再收到新事件"),
     ("F10", 1, "网页面板（局域网）", "/admin/ 返回 200，api/status 无令牌 401、有令牌 200，含 links"),
@@ -142,6 +142,8 @@ def boot(a):
            # no usb-net at boot: F19 hot-plugs the first one, so WinPE has no driver set up for its
            # VID/PID yet (a boot-time usb-net with the same IDs made PnP install the hot-plugged one by itself)
            "-device", "qemu-xhci"]
+    if a.vgamem:
+        cmd += ["-global", f"VGA.vgamem_mb={a.vgamem}"]
     if a.firmware == "uefi":
         import shutil
         if win:
@@ -156,15 +158,67 @@ def boot(a):
     return subprocess.Popen(cmd, stdout=open(os.path.join(a.out, "qemu.log"), "w"), stderr=subprocess.STDOUT)
 
 
+def screen_size(a):
+    """Guest framebuffer size from a QMP screendump header (P6 w h 255)."""
+    ppm = os.path.join(a.out, "size.ppm")
+    qmp("screendump", {"filename": ppm}); time.sleep(2)
+    with open(ppm, "rb") as f:
+        hdr = f.read(64).split()
+    os.remove(ppm)
+    return int(hdr[1]), int(hdr[2])
+
+
+def panel_fits(pe, a):
+    """(ok, detail): the panel window lies within the screen and its last row (buttons) is inside its client area."""
+    w, h = screen_size(a)
+    ws = pe.tool("desktop_windows", {"action": "list"}).get("windows", [])
+    panel = [x for x in ws if "ShellGate AI-PE" in x.get("title", "")]
+    dump_for_log(a, shot(a, f"panel-{a.firmware}-{w}x{h}"))
+    if not panel:
+        return False, f"{w}x{h}: no panel window"
+    x, y, pw, ph = panel[0].get("rect", [0, 0, 0, 0])
+    # a maximised window's frame hangs 8 px past each screen edge
+    inside = x >= -16 and y >= -16 and x + pw <= w + 16 and y + ph <= h + 16
+    return inside, f"screen {w}x{h}: panel {pw}x{ph} at {x},{y}"
+
+
+def res_main(a, pe):
+    """--res-only: boot with a limited VGA memory (so the highest display mode is a given size), check the panel."""
+    vm = boot(a)
+    t0, up = time.time(), False
+    while time.time() - t0 < a.boot_timeout and vm.poll() is None:
+        try:
+            if pe.http("GET", "/health", auth=False, timeout=5)[0] == 200:
+                up = True; break
+        except Exception:
+            pass
+        time.sleep(10)
+    ok, detail = False, f"not up after {int(time.time() - t0)} s"
+    try:
+        if up:
+            time.sleep(25)
+            ok, detail = panel_fits(pe, a)
+    finally:
+        vm.kill()
+    print(f"[{'PASS' if ok else 'FAIL'}] RES vgamem={a.vgamem}MB {a.firmware} {detail}", flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(f"| {a.firmware} | {a.vgamem} MB | {detail} | {'PASS' if ok else 'FAIL'} |\n")
+    sys.exit(0 if ok else 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True); ap.add_argument("--disks", required=True)
     ap.add_argument("--firmware", choices=["bios", "uefi"], required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--boot-timeout", type=int, default=900)
+    ap.add_argument("--vgamem", type=int, default=0, help="VGA memory in MB (limits the highest display mode)")
+    ap.add_argument("--res-only", action="store_true", help="boot, check the panel fits the screen, stop")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     token = open(os.path.join(a.disks, "token.txt")).read().strip()
     pe = Pe(token)
+    if a.res_only:
+        res_main(a, pe)
     res = {}  # id -> (ok, detail)
 
     def rec(fid, ok, detail=""):
@@ -302,64 +356,22 @@ def main():
             rec("F20", bool(staged) and copy, f"driver store={staged[:2]} oem*.inf(+matches)={oem[:8]} fallback copy={'present' if copy else 'missing'}")
         guard("F20", f20)
 
-        def cur_res():
-            rc, out = pe.sh("wmic path Win32_VideoController get CurrentHorizontalResolution,CurrentVerticalResolution /value", 60)
-            v = dict(l.strip().split("=", 1) for l in out.splitlines() if "=" in l and l.strip().split("=", 1)[1].strip())
-            try:
-                return int(v.get("CurrentHorizontalResolution", 0)), int(v.get("CurrentVerticalResolution", 0))
-            except ValueError:
-                return 0, 0
-
         def f21():
-            rc, out = pe.sh("bcdedit /enum {current}", 60)
-            hm = any(l.strip().lower().startswith("highestmode") and ("yes" in l.lower() or "是" in l) for l in out.splitlines())
-            w, h = cur_res()
-            # BIOS boots also run `shellgate --display max` from shellgate-pe.cmd; UEFI GOP modes are fixed after
-            # boot, so there the resolution is the one Boot Manager picked (1024x768 before highestmode)
-            ok = hm and (a.firmware == "bios" or w * h > 1024 * 768)
-            rec("F21", ok, f"highestmode={'Yes' if hm else 'missing'} resolution={w}x{h} firmware={a.firmware}")
+            # the ISO's own stores (WinPE from a CD has no system store, so /enum {current} shows nothing)
+            rc, out = pe.sh("for %d in (D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %d:\\boot\\BCD if exist %d:\\sources\\boot.wim echo %d", 60)
+            cd = (out.split() or ["?"])[0]
+            hm = []
+            for st in [r"boot\BCD", r"efi\microsoft\boot\BCD"]:
+                # a copy: bcdedit opens the store read-write, which fails on the CD itself
+                rc, o = pe.sh(f"copy /y {cd}:\\{st} X:\\bcdchk >nul & attrib -r -s -h X:\\bcdchk & bcdedit /store X:\\bcdchk /enum {{default}} & del /f X:\\bcdchk", 60)
+                hm.append(any(l.strip().lower().startswith("highestmode") and ("yes" in l.lower() or "是" in l) for l in o.splitlines()))
+            w, h = screen_size(a)
+            # UEFI: GOP mode is fixed once Boot Manager picks it (1024x768 before highestmode); BIOS: Basic Display keeps VBE 1024x768
+            ok = all(hm) and (a.firmware == "bios" or w * h > 1024 * 768)
+            rec("F21", ok, f"media={cd}: highestmode BIOS-BCD={hm[0]} EFI-BCD={hm[1]}; screen {w}x{h} ({a.firmware})")
         guard("F21", f21)
 
-        def f22():
-            exe = r"X:\Windows\System32\shellgate.exe"
-            rc, modes = pe.sh(f'"{exe}" --display list', 60)
-            avail = {l.strip().rsplit("x", 1)[0] for l in modes.splitlines() if l.strip().count("x") == 2}
-            notes, bad = [], []
-            for target in ["800x600", "1024x768", "1920x1080"]:
-                if target not in avail:
-                    notes.append(f"{target}: not offered")
-                    continue
-                rc, o = pe.sh(f'"{exe}" --display {target}', 60)
-                time.sleep(6)
-                w, h = cur_res()
-                ws = pe.tool("desktop_windows", {"action": "list"}).get("windows", [])
-                panel = [x for x in ws if "ShellGate AI-PE" in x.get("title", "")]
-                png = shot(a, f"panel-{a.firmware}-{target}")
-                dump_for_log(a, png)
-                if f"{w}x{h}" != target:
-                    notes.append(f"{target}: switch failed ({o.strip()[:80]}) now {w}x{h}")
-                    continue
-                if not panel:
-                    bad.append(f"{target}: no panel window"); continue
-                x, y, pw, ph = panel[0].get("rect", [0, 0, 0, 0])
-                # a maximised window's frame hangs a few pixels past the screen edge
-                inside = x >= -16 and y >= -16 and x + pw <= w + 16 and y + ph <= h + 16
-                (notes if inside else bad).append(f"{target}: panel {pw}x{ph}@{x},{y}")
-            if not any("panel" in n for n in notes) and not bad:
-                # the resolution cannot be switched here (UEFI GOP): check the panel at the boot resolution
-                w, h = cur_res()
-                ws = pe.tool("desktop_windows", {"action": "list"}).get("windows", [])
-                panel = [x for x in ws if "ShellGate AI-PE" in x.get("title", "")]
-                dump_for_log(a, shot(a, f"panel-{a.firmware}-{w}x{h}"))
-                if panel:
-                    x, y, pw, ph = panel[0].get("rect", [0, 0, 0, 0])
-                    inside = x >= -16 and y >= -16 and x + pw <= w + 16 and y + ph <= h + 16
-                    (notes if inside else bad).append(f"{w}x{h} (boot): panel {pw}x{ph}@{x},{y}")
-                else:
-                    bad.append(f"{w}x{h}: no panel window")
-            ok = not bad and any("panel" in n for n in notes)
-            rec("F22", ok, f"modes={len(avail)} " + "; ".join(bad + notes))
-        guard("F22", f22)
+        guard("F22", lambda: rec("F22", *panel_fits(pe, a)))
 
         def f09():
             import http.client

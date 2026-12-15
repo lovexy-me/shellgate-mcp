@@ -75,9 +75,11 @@ jobs:
     timeout-minutes: 90
     outputs:
       # the Windows job cannot recompute it: hashFiles there sees CRLF checkouts and gives another key
-      key: netdrv-out-${{ hashFiles('editions/pe/pe-build/netdrivers.json', 'editions/pe/pe-build/netdrv.py') }}
+      key: ${{ steps.k.outputs.key }}
     steps:
       - uses: actions/checkout@v4
+      - id: k
+        run: echo "key=netdrv-out-${{ hashFiles('editions/pe/pe-build/netdrivers.json', 'editions/pe/pe-build/netdrv.py') }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         id: out
         with:

@@ -73,6 +73,9 @@ jobs:
     if: github.event.inputs.e2e_from_run == '' || github.event.inputs.e2e_from_run == null
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    outputs:
+      # the Windows job cannot recompute it: hashFiles there sees CRLF checkouts and gives another key
+      key: netdrv-out-${{ hashFiles('editions/pe/pe-build/netdrivers.json', 'editions/pe/pe-build/netdrv.py') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -168,7 +171,7 @@ jobs:
         if: steps.want.outputs.go == 'true'
         with:
           path: netdrv-out
-          key: netdrv-out-${{ hashFiles('editions/pe/pe-build/netdrivers.json', 'editions/pe/pe-build/netdrv.py') }}
+          key: ${{ needs.netdrv.outputs.key }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - name: Build ShellGate PE

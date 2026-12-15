@@ -269,3 +269,13 @@ mod tests {
         assert_eq!(d, vec!["0  WDC WDS120G2G0A-00JH30  120 GB", "1  WDC WD5000AAKX-08U6AA0  500 GB"]);
     }
 }
+
+/// The panel's line for the ISO's NIC driver pack: what autonet loaded and how it went.
+pub fn netdrv_line(nd: &serde_json::Value) -> String {
+    if nd["pack"].is_null() { return "ISO 里没有驱动包（\\sgdrv）".into(); }
+    let rs = nd["results"].as_array().cloned().unwrap_or_default();
+    if rs.is_empty() { return "驱动包已就绪，没有要装的网卡".into(); }
+    let ok = rs.iter().filter(|r| r["result"] == "ok").count();
+    let items: Vec<String> = rs.iter().map(|r| format!("{} {}", r["inf"].as_str().unwrap_or("?"), if r["result"] == "ok" { "已加载".to_string() } else { format!("失败（{}）", r["result"].as_str().unwrap_or("?")) })).collect();
+    format!("自动加载 {}/{} 个 — {}", ok, rs.len(), items.join("；"))
+}

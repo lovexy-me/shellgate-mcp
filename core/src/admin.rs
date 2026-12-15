@@ -137,6 +137,7 @@ async fn status(State(ctx): State<Arc<AdminCtx>>, h: HeaderMap) -> Response {
     let (links, online) = tokio::task::spawn_blocking(|| (crate::netup::links(), crate::netup::online())).await.unwrap_or_default();
     v["links"] = json!(links.iter().map(crate::netup::Link::json).collect::<Vec<_>>());
     v["online"] = json!(online);
+    v["netdrv"] = events::state_of("netdrv").unwrap_or(Value::Null);
     let (_, _, tail) = crate::net::tunnel_log_state(&ctx.s.state_dir);
     v["tunnel_log"] = json!(tail.iter().map(|l| red.text(&crate::redact::mask_ingress_hosts(l), &mut c)).collect::<Vec<_>>());
     j(StatusCode::OK, v)

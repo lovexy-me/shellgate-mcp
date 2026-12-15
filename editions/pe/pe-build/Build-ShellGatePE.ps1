@@ -34,6 +34,7 @@ param(
     [string]$Out = "$PSScriptRoot\..\..\build\pe",
     [string]$ShellGate,                       # shellgate.exe for this arch; default: looked up next to the script
     [string]$Drivers,                         # extra .inf tree to inject (Intel RST/VMD, NIC, ...)
+    [string]$NetDrivers,                      # netdrv.py output (netdrv-<arch>.7z + <arch>\index.tsv): SDIO LAN/WLAN pack, put on the ISO as \sgdrv\<arch>\
     [string]$Extras,                          # extra tools tree copied into Program Files verbatim
     [ValidateSet('latest', '2004')][string]$AdkVersion = 'latest',
     [switch]$Full,
@@ -452,6 +453,21 @@ try {
 $wim = Join-Path $Out "ShellGatePE-$Arch.wim"
 Copy-Item "$Media\media\sources\boot.wim" $wim -Force
 Say "WIM: $wim ($([math]::Round((Get-Item $wim).Length/1MB,1)) MB)"
+
+# --- universal NIC drivers (SDIO LAN + WLAN, see netdrivers.json / netdrv.py): NOT in boot.wim (it is
+# loaded into RAM); the pack sits on the ISO as \sgdrv\<arch>\netdrv.7z + index.tsv and shellgate --pe
+# extracts only the INF folders whose hardware IDs match a driverless device, then drvloads them.
+if ($NetDrivers -and $Skip -notcontains 'netdrivers') {
+    $nd7z = Join-Path $NetDrivers "netdrv-$Arch.7z"; $ndIdx = Join-Path $NetDrivers "$Arch\index.tsv"
+    if (-not (Test-Path $nd7z) -or -not (Test-Path $ndIdx)) { Die "NetDrivers: $nd7z / $ndIdx not found" }
+    $ndDst = Join-Path $Media "media\sgdrv\$Arch"
+    New-Item -ItemType Directory -Force -Path $ndDst | Out-Null
+    Copy-Item $nd7z (Join-Path $ndDst 'netdrv.7z') -Force
+    Copy-Item $ndIdx (Join-Path $ndDst 'index.tsv') -Force
+    $st = Join-Path $NetDrivers "$Arch\stats.json"; if (Test-Path $st) { Copy-Item $st (Join-Path $ndDst 'stats.json') -Force }
+    $ndMB = [math]::Round(((Get-ChildItem $ndDst -File | Measure-Object Length -Sum).Sum) / 1MB, 1)
+    Say "万能网卡驱动 -> \sgdrv\$Arch（$ndMB MB，$(@(Get-Content $ndIdx).Count) 条硬件 ID）"
+}
 
 if (-not $NoIso) {
     if (-not $adk.Oscdimg) { Die "oscdimg.exe not found in the ADK Deployment Tools" }

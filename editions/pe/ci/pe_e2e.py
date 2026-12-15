@@ -26,6 +26,7 @@ FEATURES = [
     ("F21", 1, "BCD highestmode：启动管理器用固件最高显示模式", "ISO 里两份 BCD（boot\\BCD、efi\\microsoft\\boot\\BCD）都有 highestmode Yes；UEFI 屏幕高于旧版的 1024x768"),
     ("F22", 1, "面板不超出屏幕", "当前分辨率下面板窗口在屏幕内并截图；800x600/1024x768/1920x1080 由 res 作业限 VGA 显存逐一启动验证"),
     ("F23", 1, "局域网 /admin/ 手机可用", "无头 Chrome 以手机尺寸（390x844，触屏）登录 /admin/：状态区有内容，页面没有横向溢出；截图写进日志"),
+    ("F24", 1, "万能网卡驱动（SDIO 有线+无线，x64/x86 分包）按硬件 ID 自动加载", "QEMU 加 rtl8139/pcnet/vmxnet3（WinPE 无自带驱动）：驱动包索引里有的，开机后 autonet 从 ISO 的 \\sgdrv 解出并 drvload，设备错误码变 0，/admin/api/status 的 netdrv 记录结果"),
     ("F09", 1, "事件流 SSE", "GET /admin/api/events 先给 state，再收到新事件"),
     ("F10", 1, "网页面板（局域网）", "/admin/ 返回 200，api/status 无令牌 401、有令牌 200，含 links"),
     ("F11", 1, "管理页登录与轮询无竞态（11-12 缺陷 3-A）", "admin.html：迟到的 401 不清掉新登录的令牌（静态检查 _tok 比对）"),
@@ -75,6 +76,10 @@ class Pe:
     def sh(self, cmd, timeout=300):
         r = self.confirmed("run_command", {"command": cmd, "timeout": timeout}, timeout + 30)
         return r.get("exit_code", -1), (r.get("stdout", "") or "") + (r.get("stderr", "") or "")
+
+
+# QEMU NIC model -> its PCI ID. WinPE (Windows 10/11) has no in-box driver for these.
+EXTRA_NICS = [("rtl8139", "PCI\\VEN_10EC&DEV_8139"), ("pcnet", "PCI\\VEN_1022&DEV_2000"), ("vmxnet3", "PCI\\VEN_15AD&DEV_07B0")]
 
 
 def qmp(cmd, args=None):
@@ -142,6 +147,9 @@ def boot(a):
            # no usb-net at boot: F19 hot-plugs the first one, so WinPE has no driver set up for its
            # VID/PID yet (a boot-time usb-net with the same IDs made PnP install the hot-plugged one by itself)
            "-device", "qemu-xhci"]
+    # F24: NICs WinPE has no in-box driver for; autonet must load them from the ISO's SDIO pack (\sgdrv)
+    for i, (model, _vid) in enumerate(EXTRA_NICS):
+        cmd += ["-netdev", f"user,id=xn{i},restrict=on,net=10.0.{20 + i}.0/24", "-device", f"{model},netdev=xn{i}"]
     if a.vgamem:
         # an explicit std VGA: "-global VGA.vgamem_mb" went unused (this QEMU's default display device is not "VGA")
         cmd += ["-vga", "none", "-device", f"VGA,vgamem_mb={a.vgamem}"]
@@ -358,6 +366,44 @@ def main():
             copy = "present" in out2
             rec("F20", bool(staged) and copy, f"driver store={staged[:2]} oem*.inf(+matches)={oem[:8]} fallback copy={'present' if copy else 'missing'}")
         guard("F20", f20)
+
+        def f24():
+            # cold-plugged rtl8139 / pcnet / vmxnet3: each one the ISO's index lists must end with a driver
+            # (code 0) loaded by autonet from \sgdrv; ones the pack does not cover are reported, not failed
+            rc, out = pe.sh("for %d in (D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %d:\\sgdrv\\amd64\\index.tsv echo %d", 60)
+            drive = (out.split() or [""])[0]
+            if not drive:
+                rec("F24", False, "no \\sgdrv\\amd64\\index.tsv on any drive"); return
+            t1, codes, nd = time.time(), {}, {}
+            while time.time() - t1 < 240:
+                rc, out = pe.sh("wmic path Win32_PnPEntity get ConfigManagerErrorCode,PNPDeviceID /value", 120)
+                codes, code = {}, None
+                for l in out.splitlines():
+                    l = l.strip()
+                    if l.startswith("ConfigManagerErrorCode="):
+                        code = l.split("=", 1)[1]
+                    elif l.startswith("PNPDeviceID="):
+                        dev = l.split("=", 1)[1].upper()
+                        for _m, vid in EXTRA_NICS:
+                            if dev.startswith(vid):
+                                codes[vid] = code
+                st, s = pe.http("GET", "/admin/api/status")
+                nd = (s or {}).get("netdrv") or {}
+                if codes and all(c == "0" for c in codes.values()):
+                    break
+                time.sleep(20)
+            notes, ok, tested = [], True, 0
+            for model, vid in EXTRA_NICS:
+                rc, out = pe.sh(f'findstr /b /i /c:"{vid}" {drive}:\\sgdrv\\amd64\\index.tsv', 60)
+                listed = rc == 0 and out.strip() != ""
+                r = [x for x in nd.get("results", []) if x.get("hwid", "").upper().startswith(vid)]
+                c = codes.get(vid)
+                if listed:
+                    tested += 1
+                    ok = ok and c == "0" and bool(r) and r[0].get("result") == "ok"
+                notes.append(f"{model}: {'in pack' if listed else 'not in pack'}, code={c}, autonet={(r[0].get('inf'), r[0].get('result')) if r else None}")
+            rec("F24", ok and tested > 0, f"pack={nd.get('pack')} | " + " | ".join(notes))
+        guard("F24", f24)
 
         def f21():
             # the ISO's own stores (WinPE from a CD has no system store, so /enum {current} shows nothing)

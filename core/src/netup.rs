@@ -225,6 +225,46 @@ pub fn tether_fixes(devs: &[PnpDev], tried: &std::collections::HashSet<String>) 
         .collect()
 }
 
+// ---------------------------------------------------------------- universal NIC drivers (WinPE)
+// The PE build puts SDIO's LAN + WLAN drivers on the ISO as \sgdrv\<arch>\netdrv.7z with index.tsv
+// (hwid, folder id, INF name, DriverVer date, version, class, min OS; see editions/pe/pe-build/netdrv.py).
+// Each autonet round, a driverless (problem 28) PCI / USB / SDIO device whose hardware or compatible
+// ID is in the index gets its INF folder extracted to X:\sgdrv and drvloaded, once per device.
+
+/// One index row: folder id, INF file name, DriverVer date (m/d/yyyy).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetDrv { pub id: String, pub inf: String, pub date: String }
+
+/// index.tsv -> upper-case hardware ID -> rows.
+pub fn parse_netidx(t: &str) -> std::collections::HashMap<String, Vec<NetDrv>> {
+    let mut m: std::collections::HashMap<String, Vec<NetDrv>> = std::collections::HashMap::new();
+    for l in t.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 4 || f[0].is_empty() { continue; }
+        m.entry(f[0].trim().to_ascii_uppercase()).or_default().push(NetDrv { id: f[1].into(), inf: f[2].into(), date: f[3].into() });
+    }
+    m
+}
+
+fn date_key(d: &str) -> (u32, u32, u32) {
+    let p: Vec<u32> = d.split('/').filter_map(|x| x.trim().parse().ok()).collect();
+    if p.len() == 3 { (p[2], p[0], p[1]) } else { (0, 0, 0) }
+}
+
+/// The driver for a device: the most specific of its IDs that the index knows (hardware IDs in order,
+/// then compatible IDs; never a bare class ID), newest DriverVer among that ID's rows.
+pub fn netdrv_match(idx: &std::collections::HashMap<String, Vec<NetDrv>>, d: &PnpDev) -> Option<(NetDrv, String)> {
+    let bus_ok = |id: &str| ["PCI\\", "USB\\", "SDIO\\"].iter().any(|b| id.starts_with(b));
+    for id in d.hwids.iter().chain(d.compat.iter()) {
+        let u = id.trim().to_ascii_uppercase();
+        if !bus_ok(&u) || u.starts_with("PCI\\CC_") || u.starts_with("USB\\CLASS_") { continue; }
+        if let Some(rows) = idx.get(&u) {
+            if let Some(best) = rows.iter().max_by_key(|r| date_key(&r.date)) { return Some((best.clone(), id.trim().to_string())); }
+        }
+    }
+    None
+}
+
 /// The device's first hardware ID for logs (vendor / product / interface, no serial), capped.
 pub fn hwid_for_log(d: &PnpDev) -> String {
     d.hwids.first().map(|h| h.chars().take(60).collect()).unwrap_or_else(|| "?".into())
@@ -314,6 +354,77 @@ async fn run_out(exe: &str, args: &[&str]) -> String {
         Ok(Err(e)) => format!("cannot run: {e}"),
         Err(_) => "timed out".into(),
     }
+}
+
+/// WinPE: where the ISO's NIC driver pack is (the volume with \sgdrv\<arch>\index.tsv, the boot ISO first).
+#[cfg(windows)]
+fn netdrv_pack() -> Option<String> {
+    let arch = if cfg!(target_pointer_width = "64") { "amd64" } else { "x86" };
+    let id = std::env::var("SystemRoot").ok().and_then(|r| std::fs::read_to_string(std::path::Path::new(&r).join("System32").join("sgpe-id.txt")).ok()).unwrap_or_default();
+    let mut vs = crate::platform::volumes();
+    vs.sort_by_key(|v| !v.label.eq_ignore_ascii_case(id.trim()));
+    vs.into_iter().map(|v| format!("{}sgdrv\\{arch}", if v.root.ends_with('\\') { v.root.clone() } else { format!("{}\\", v.root) }))
+        .find(|d| std::path::Path::new(&format!("{d}\\index.tsv")).is_file())
+}
+
+#[cfg(windows)]
+async fn run_path(exe: &str, args: &[&str]) -> (bool, String) {
+    let mut c = crate::platform::new_command(exe);
+    c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    match tokio::time::timeout(Duration::from_secs(180), c.output()).await {
+        Ok(Ok(o)) => (o.status.success(), crate::platform::decode_output(&[o.stdout, o.stderr].concat()).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()),
+        Ok(Err(e)) => (false, format!("cannot run: {e}")),
+        Err(_) => (false, "timed out".into()),
+    }
+}
+
+/// WinPE only: load the ISO pack's driver for driverless NICs. Results go to state "netdrv" (the panel
+/// and /admin show them) and the event log. Returns true when it acted.
+#[cfg(windows)]
+async fn netpack_drivers(s: &Settings, tried: &mut std::collections::HashSet<String>, results: &mut Vec<Value>) -> bool {
+    if !crate::platform::is_winpe() { return false; }
+    let devs = tokio::task::spawn_blocking(pnp::problem_devices).await.unwrap_or_default();
+    let todo: Vec<&PnpDev> = devs.iter().filter(|d| d.problem == PROB_NO_DRIVER && !d.instance.is_empty()
+        && !tried.contains(&format!("nd:{}", d.instance.to_ascii_uppercase()))
+        && tether_kind(&[d.compat.clone(), d.hwids.clone()].concat()).is_none()).collect();
+    if todo.is_empty() { return false; }
+    let log = |m: String| { crate::net::pe_log(&s.state_dir, &m); crate::events::ev(format!("network: {m}")); };
+    let Some(pack) = tokio::task::spawn_blocking(netdrv_pack).await.ok().flatten() else {
+        for d in &todo { tried.insert(format!("nd:{}", d.instance.to_ascii_uppercase())); }
+        crate::events::set_state("netdrv", json!({"pack": null, "results": results}));
+        log("no NIC driver pack (\\sgdrv) on any volume".into());
+        return false;
+    };
+    let idx = parse_netidx(&std::fs::read_to_string(format!("{pack}\\index.tsv")).unwrap_or_default());
+    let sz = std::env::var("ProgramFiles").unwrap_or_else(|_| "X:\\Program Files".into());
+    let seven = [format!("{sz}\\ShellGatePE\\7zip\\7za.exe"), format!("{sz}\\ShellGatePE\\7zip-full\\7z.exe")].into_iter().find(|p| std::path::Path::new(p).is_file());
+    let mut acted = false;
+    for d in todo {
+        tried.insert(format!("nd:{}", d.instance.to_ascii_uppercase()));
+        let Some((drv, id)) = netdrv_match(&idx, d) else { continue };
+        acted = true;
+        let dir = format!("X:\\sgdrv\\drv\\{}", drv.id);
+        let outcome = if let Some(sev) = &seven {
+            let (ok, msg) = run_path(sev, &["x", "-y", "-oX:\\sgdrv", &format!("{pack}\\netdrv.7z"), &format!("drv\\{}\\*", drv.id)]).await;
+            let inf = format!("{dir}\\{}", drv.inf);
+            if !ok || !std::path::Path::new(&inf).is_file() { format!("extract failed: {msg}") } else {
+                log(format!("drvload {} ({}) for {id} -> {}", drv.inf, drv.id, run_out("drvload", &[&inf]).await));
+                let inst = d.instance.clone();
+                let mut prob = tokio::task::spawn_blocking(move || { pnp::rescan(); std::thread::sleep(Duration::from_secs(3)); pnp::problem_of(&inst) }).await.ok().flatten();
+                if prob == Some(PROB_NO_DRIVER) {
+                    let (id2, inst) = (id.clone(), d.instance.clone());
+                    let r = tokio::task::spawn_blocking(move || { let r = pnp::force_inf(&id2, &inf); pnp::rescan(); std::thread::sleep(Duration::from_secs(3)); (r, pnp::problem_of(&inst)) }).await.unwrap_or_default();
+                    log(format!("still no driver after drvload; UpdateDriverForPlugAndPlayDevices -> {}", r.0));
+                    prob = r.1;
+                }
+                match prob { Some(0) => "ok".into(), Some(p) => format!("problem code {p}"), None => "device gone".into() }
+            }
+        } else { "7-Zip not in the image".into() };
+        log(format!("NIC driver {} for {}: {outcome}", drv.inf, hwid_for_log(d)));
+        results.push(json!({"hwid": hwid_for_log(d), "matched": id, "inf": drv.inf, "id": drv.id, "date": drv.date, "result": outcome}));
+    }
+    crate::events::set_state("netdrv", json!({"pack": pack, "results": results}));
+    acted
 }
 
 /// WinPE only: install the in-box driver for phones plugged in after boot. Returns true when it acted.
@@ -408,10 +519,20 @@ pub async fn autonet(s: Settings) {
     let mut last = String::new();
     #[cfg(windows)]
     let mut tried = std::collections::HashSet::new();
+    #[cfg(windows)]
+    let mut nd_results: Vec<Value> = vec![];
+    #[cfg(windows)]
+    if crate::platform::is_winpe() {
+        let pack = tokio::task::spawn_blocking(netdrv_pack).await.ok().flatten();
+        crate::events::set_state("netdrv", json!({"pack": pack, "results": []}));
+    }
     loop {
         // a phone plugged in after boot gets no driver from WinPE's PnP: install it before looking at links
         #[cfg(windows)]
         tether_drivers(&s, &mut tried).await;
+        // NICs WinPE has no driver for: the ISO's SDIO pack, matched by hardware ID
+        #[cfg(windows)]
+        netpack_drivers(&s, &mut tried, &mut nd_results).await;
         let (ls, on) = tokio::task::spawn_blocking(|| (links(), online())).await.unwrap_or_default();
         let (next, act, mut wait) = step(&ph, &ls, on, wifi_known);
         match (&ph, &next) {
@@ -441,6 +562,17 @@ pub async fn autonet(s: Settings) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn netdrv_index_match() {
+        let idx = parse_netidx("PCI\\VEN_10EC&DEV_8139\tabc\tnetrtl.inf\t1/2/2008\t5.1\tnet\t5.1\nPCI\\VEN_10EC&DEV_8139\tdef\trtl8139.inf\t6/30/2015\t6.1\tnet\t6.1\nPCI\\VEN_8086&DEV_15BC&SUBSYS_000\tx1\te1d.inf\t3/1/2024\t12\tnet\t10.0\nPCI\\CC_0200\tbad\tcls.inf\t1/1/2030\t1\tnet\t10.0\n");
+        let d = |h: &[&str], c: &[&str]| PnpDev { instance: "PCI\\X".into(), problem: 28, hwids: h.iter().map(|s| s.to_string()).collect(), compat: c.iter().map(|s| s.to_string()).collect() };
+        let (r, id) = netdrv_match(&idx, &d(&["PCI\\VEN_10EC&DEV_8139&SUBSYS_11001AF4&REV_20", "PCI\\VEN_10EC&DEV_8139"], &["PCI\\CC_0200"])).unwrap();
+        assert_eq!((r.id.as_str(), id.as_str()), ("def", "PCI\\VEN_10EC&DEV_8139"));   // newest DriverVer
+        assert!(netdrv_match(&idx, &d(&["PCI\\VEN_1234&DEV_1111"], &["PCI\\CC_0200"])).is_none());   // never a class ID
+        assert!(netdrv_match(&idx, &d(&["ACPI\\VEN_10EC&DEV_8139"], &[])).is_none());
+        assert_eq!(netdrv_match(&idx, &d(&["pci\\ven_8086&dev_15bc&subsys_000"], &[])).unwrap().0.inf, "e1d.inf");
+    }
     use super::*;
 
     #[test]

@@ -102,6 +102,7 @@ fn refresh_hardware() {
     let mut t = format!("硬盘：{}\n", if all.is_empty() { "没识别到（新笔记本可能要 Intel VMD/RST 驱动）".to_string() } else { format!("已识别 {} 块 — {}", all.len(), all.join("；")) });
     t += &format!("网卡：{}\n", if nics.is_empty() { "没识别到".to_string() } else { format!("已识别 {} 块 — {}", nics.len(), nics.join("；")) });
     t += &format!("缺驱动：{}", if bad.is_empty() { "无".to_string() } else { format!("{} 个 — {}", bad.len(), bad.join("；")) });
+    if let Some(nd) = crate::events::state_of("netdrv") { t += &format!("\n万能网卡驱动：{}", crate::panel_text::netdrv_line(&nd)); }
     let (images, preselect) = images();
     if let Ok(mut h) = HW_TEXT.lock() { *h = Some(HwInfo { text: t, disks, images, preselect }); }
 }

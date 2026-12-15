@@ -67,8 +67,73 @@ jobs:
           path: sgbin/
           retention-days: 1
 
+  netdrv:
+    # SDIO LAN + WLAN packs -> per-arch NIC driver pack (netdrivers.json, netdrv.py). Driver binaries never
+    # enter the repository or an artifact: they live in the Actions cache only (the text stats are uploaded).
+    if: github.event.inputs.e2e_from_run == '' || github.event.inputs.e2e_from_run == null
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: out
+        with:
+          path: netdrv-out
+          key: netdrv-out-${{ hashFiles('editions/pe/pe-build/netdrivers.json', 'editions/pe/pe-build/netdrv.py') }}
+          enableCrossOsArchive: true
+      - uses: actions/cache@v4
+        if: steps.out.outputs.cache-hit != 'true'
+        with:
+          path: netdrv-dl
+          key: netdrv-dl-${{ hashFiles('editions/pe/pe-build/netdrivers.json') }}
+      - name: Fetch SDIO LAN/WLAN packs (webseed, else the official torrent)
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y aria2 p7zip-full >/dev/null
+          python3 editions/pe/pe-build/netdrv-fetch.py editions/pe/pe-build/netdrivers.json netdrv-dl
+      - name: Unpack, select, pack per arch
+        if: steps.out.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p src
+          for f in netdrv-dl/*.7z; do 7z x -y -bso0 -bsp0 -o"src/$(basename "$f" .7z)" "$f"; done
+          du -sh src/*
+          python3 editions/pe/pe-build/netdrv.py src netdrv-out
+          for a in amd64 x86; do
+            (cd netdrv-out/$a && 7z a -t7z -mx=9 -ms=16m -mmt=on -bso0 -bsp0 ../netdrv-$a.7z drv)
+            du -sh netdrv-out/$a/drv
+          done
+          rm -rf netdrv-out/amd64/drv netdrv-out/x86/drv
+          sha256sum netdrv-dl/*.7z > netdrv-out/sources.sha256
+      - name: Report
+        run: |
+          ls -la netdrv-out netdrv-out/amd64 netdrv-out/x86
+          cat netdrv-out/stats.json netdrv-out/sources.sha256
+          python3 - <<'PY'
+          ids = ["PCI\\VEN_10EC&DEV_8139", "PCI\\VEN_1022&DEV_2000", "PCI\\VEN_15AD&DEV_07B0", "PCI\\VEN_8086&DEV_100E",
+                 "PCI\\VEN_8086&DEV_10D3", "PCI\\VEN_1AF4&DEV_1000", "PCI\\VEN_8086&DEV_15BC", "PCI\\VEN_8086&DEV_15FB",
+                 "PCI\\VEN_8086&DEV_0D4F", "PCI\\VEN_8086&DEV_550A", "PCI\\VEN_8086&DEV_1A1E", "PCI\\VEN_8086&DEV_1A1F",
+                 "PCI\\VEN_10EC&DEV_C821", "PCI\\VEN_10EC&DEV_B852", "PCI\\VEN_10EC&DEV_8852", "PCI\\VEN_10EC&DEV_C852", "PCI\\VEN_10EC&DEV_B822"]
+          # Intel I219 family (HP Pro Tower 99 G9 has one of these; its exact ID is not on record)
+          ids += ["PCI\\VEN_8086&DEV_" + d for d in "15B7 15B8 15BB 15BC 15BD 15BE 15D6 15D7 15D8 15E3 0D4C 0D4D 0D4E 0D4F 0D53 0D55 15F9 15FA 15FB 15FC 1A1C 1A1D 1A1E 1A1F 0DC5 0DC6 0DC7 0DC8 550A 550B 550C 550D".split()]
+          for a in ("amd64", "x86"):
+              rows = [l.split("\t") for l in open(f"netdrv-out/{a}/index.tsv", encoding="utf-8")]
+              for i in ids:
+                  hit = sorted({(r[2], r[3]) for r in rows if r[0].upper().startswith(i)})
+                  print(a, i, len(hit), hit[:3])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netdrv-stats
+          path: |
+            netdrv-out/stats.json
+            netdrv-out/sources.sha256
+            netdrv-out/*/stats.json
+            netdrv-out/*/index.tsv
+          retention-days: 7
+
   pe:
-    needs: shellgate
+    needs: [shellgate, netdrv]
     if: github.event.inputs.e2e_from_run == '' || github.event.inputs.e2e_from_run == null
     runs-on: windows-latest
     permissions:
@@ -99,6 +164,13 @@ jobs:
         with:
           path: build/pe/download
           key: pe-dl-${{ matrix.arch }}-${{ hashFiles('editions/pe/pe-build/tools.json') }}
+      - uses: actions/cache/restore@v4
+        if: steps.want.outputs.go == 'true'
+        with:
+          path: netdrv-out
+          key: netdrv-out-${{ hashFiles('editions/pe/pe-build/netdrivers.json', 'editions/pe/pe-build/netdrv.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - name: Build ShellGate PE
         if: steps.want.outputs.go == 'true'
         shell: pwsh
@@ -106,7 +178,7 @@ jobs:
           $exe = if ('${{ matrix.arch }}' -eq 'x86') { 'sgbin\shellgate-i686-windows.exe' } else { 'sgbin\shellgate-x86_64-windows.exe' }
           $only = @('${{ github.event.inputs.components }}' -split ',' | Where-Object { $_ })
           $skip = @('${{ github.event.inputs.skip }}' -split ',' | Where-Object { $_ })
-          & editions\pe\pe-build\Build-ShellGatePE.ps1 -Arch ${{ matrix.arch }} -Out "$PWD\build\pe" -ShellGate (Resolve-Path $exe) -Skip $skip -OnlyComponents $only
+          & editions\pe\pe-build\Build-ShellGatePE.ps1 -Arch ${{ matrix.arch }} -Out "$PWD\build\pe" -ShellGate (Resolve-Path $exe) -NetDrivers "$PWD\netdrv-out" -Skip $skip -OnlyComponents $only
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the image (offline)
         if: steps.want.outputs.go == 'true'

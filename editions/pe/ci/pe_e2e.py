@@ -383,7 +383,7 @@ def main():
                     if l.startswith("ConfigManagerErrorCode="):
                         code = l.split("=", 1)[1]
                     elif l.startswith("PNPDeviceID="):
-                        dev = l.split("=", 1)[1].upper()
+                        dev = l.split("=", 1)[1].upper().replace("&AMP;", "&")   # wmic /value XML-escapes &
                         for _m, vid in EXTRA_NICS:
                             if dev.startswith(vid):
                                 codes[vid] = code
@@ -394,8 +394,8 @@ def main():
                 time.sleep(20)
             notes, ok, tested = [], True, 0
             for model, vid in EXTRA_NICS:
-                rc, out = pe.sh(f'findstr /b /i /c:"{vid}" {drive}:\\sgdrv\\amd64\\index.tsv', 60)
-                listed = rc == 0 and out.strip() != ""
+                rc, out = pe.sh(f'type {drive}:\\sgdrv\\amd64\\index.tsv | find /i /c "{vid.split(chr(92))[1]}"', 120)   # find: no backslash escapes, unlike findstr
+                listed = any(x.strip().isdigit() and int(x.strip()) > 0 for x in out.splitlines())
                 r = [x for x in nd.get("results", []) if x.get("hwid", "").upper().startswith(vid)]
                 c = codes.get(vid)
                 if listed:

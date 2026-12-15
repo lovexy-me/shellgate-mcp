@@ -191,6 +191,22 @@ def files_for(secs, st, arch, inf_dir):
     return files
 
 
+def pe_machine(path):
+    """PE header machine of a .sys/.dll: 'amd64', 'x86', other string, or None when not a PE file."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(4096)
+        if b[:2] != b"MZ":
+            return None
+        o = int.from_bytes(b[0x3C:0x40], "little")
+        if b[o:o + 4] != b"PE\0\0":
+            return None
+        m = int.from_bytes(b[o + 4:o + 6], "little")
+        return {0x8664: "amd64", 0x14C: "x86"}.get(m, hex(m))
+    except OSError:
+        return None
+
+
 def resolve(inf_dir, rel):
     """Case-insensitive lookup of rel under inf_dir."""
     cur = inf_dir
@@ -229,9 +245,18 @@ def main(src, out):
     for arch, targets in ARCHES.items():
         # candidates: (inf, minver, ids)
         win = {}   # (target, hwid) -> (rankkey, idx)
+        wrong_arch = 0
         for i, (p, secs, st, cls, dkey, vkey, date, ver, models) in enumerate(parsed):
             if cls and cls not in NET_CLASSES:
                 continue
+            if arch in models:
+                # an INF can claim a platform its binaries are not built for ("NT" decorations, copied INFs):
+                # trust the .sys files' PE headers when there are any
+                sysm = [pe_machine(f) for f in (resolve(os.path.dirname(p), r) for r in files_for(secs, st, arch, os.path.dirname(p)) if r.lower().endswith(".sys")) if f]
+                sysm = [m for m in sysm if m]
+                if sysm and arch not in sysm:
+                    wrong_arch += 1
+                    continue
             for mv, ids in models.get(arch, []):
                 for t in targets:
                     if mv > t:
@@ -283,7 +308,7 @@ def main(src, out):
                 index.append(f"{x}\t{did}\t{os.path.basename(p)}\t{date}\t{ver}\t{cls}\t{minv[0]}.{minv[1]}")
         index = sorted(set(index))
         open(os.path.join(adir, "index.tsv"), "w", encoding="utf-8", newline="\n").write("\n".join(index) + "\n")
-        st_ = {"infs_kept": len(seen), "infs_duplicate": dup, "files": nfiles, "bytes": size,
+        st_ = {"infs_kept": len(seen), "infs_duplicate": dup, "infs_wrong_arch": wrong_arch, "files": nfiles, "bytes": size,
                "files_missing": missing, "hwids": len({l.split("\t")[0] for l in index}), "by_ext": dict(ext_count)}
         json.dump(st_, open(os.path.join(adir, "stats.json"), "w"), indent=1)
         report["arches"][arch] = st_

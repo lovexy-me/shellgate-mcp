@@ -4,7 +4,8 @@
     "fetched from SDIO's own distribution only (its webseed over HTTPS, else the official SDIO_Update.torrent",
     "by its pinned info-hash). Nothing here is committed to the repository; netdrv.py turns the unpacked",
     "packs into one small per-arch pack (inf/sys/cat + the files each INF itself names, no installers).",
-    "sha256 null = not pinned yet: the torrent's own piece hashes verify the file; the build prints its sha256."
+    "Realtek-XP and WLAN-WiFi are not on the webseed (404): they come from the torrent; their sha256 was taken",
+    "from the first torrent-verified fetch (CI 12-15). sha256 null = not pinned: torrent piece hashes verify it."
   ],
   "source": "https://www.glenn.delahoy.com/snappy-driver-installer-origin",
   "torrent": "https://glenn.delahoy.com/downloads/sdio/SDIO_Update.torrent",
@@ -14,8 +15,8 @@
   "packs": [
     {"path": "drivers/DP_LAN_Intel_26111.7z",      "size": 24538980,  "sha256": "cddc657f6a8dab7cb48fc1464a6f8af19cdd67b98e8771a9791b213fda2529b7"},
     {"path": "drivers/DP_LAN_Realtek-NT_26111.7z", "size": 21144861,  "sha256": "10af57e9f0c4d41f743020d2bef5ef1ebd089eaac46cb22814a2a3970b42d652"},
-    {"path": "drivers/DP_LAN_Realtek-XP_26040.7z", "size": 5265587,   "sha256": null},
+    {"path": "drivers/DP_LAN_Realtek-XP_26040.7z", "size": 5265587,   "sha256": "0fd80bf561613640984551b850b5bb665786b47573b67e92e194f56e3c12bc13"},
     {"path": "drivers/DP_LAN_Others_26111.7z",     "size": 228555999, "sha256": "38a725a226511ffc4550274c1e30eb9af21aac8ae7219d9e387bee4d2b5b7ba1"},
-    {"path": "drivers/DP_WLAN-WiFi_26082.7z",      "size": 714599698, "sha256": null}
+    {"path": "drivers/DP_WLAN-WiFi_26082.7z",      "size": 714599698, "sha256": "148c3234dd52e9edd7b065148ae7a593398ee8fde976db664a17f71368e24528"}
   ]
 }

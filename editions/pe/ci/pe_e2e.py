@@ -392,7 +392,7 @@ def main():
                 if codes and all(c == "0" for c in codes.values()):
                     break
                 time.sleep(20)
-            notes, ok, tested = [], True, 0
+            notes, ok, tested, loaded = [], True, 0, 0
             for model, vid in EXTRA_NICS:
                 rc, out = pe.sh(f'type {drive}:\\sgdrv\\amd64\\index.tsv | find /i /c "{vid.split(chr(92))[1]}"', 120)   # find: no backslash escapes, unlike findstr
                 listed = any(x.strip().isdigit() and int(x.strip()) > 0 for x in out.splitlines())
@@ -400,9 +400,12 @@ def main():
                 c = codes.get(vid)
                 if listed:
                     tested += 1
-                    ok = ok and c == "0" and bool(r) and r[0].get("result") == "ok"
-                notes.append(f"{model}: {'in pack' if listed else 'not in pack'}, code={c}, autonet={(r[0].get('inf'), r[0].get('result')) if r else None}")
-            rec("F24", ok and tested > 0, f"pack={nd.get('pack')} | " + " | ".join(notes))
+                    # code 0 with no autonet entry = WinPE bound an in-box driver itself (rtl8139 on 26100)
+                    ok = ok and c == "0" and (not r or r[0].get("result") == "ok")
+                    loaded += 1 if r and r[0].get("result") == "ok" else 0
+                src = "in-box" if c == "0" and not r else (f"{r[0].get('inf')} {r[0].get('result')}" if r else "none")
+                notes.append(f"{model}: {'in pack' if listed else 'not in pack'}, code={c}, driver={src}")
+            rec("F24", ok and loaded > 0, f"pack={nd.get('pack')} loaded by autonet={loaded}/{tested} | " + " | ".join(notes))
         guard("F24", f24)
 
         def f21():
